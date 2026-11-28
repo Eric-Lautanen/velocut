@@ -414,26 +414,19 @@ pub fn active_transition_at(state: &ProjectState) -> Option<TransitionZone<'_>> 
             let local_blend = t - zone_start; // 0.0 .. D
             let alpha = (local_blend / d).clamp(0.0, 1.0) as f32;
 
-            const ONE_FRAME: f64 = 1.0 / 30.0;
-
-            // Source timestamps (centered on cut):
-            //   clip_a: last D/2 of its source playing out over the full zone.
-            //     In the second half (local_blend > half_d), clip_a freezes at its
-            //     last valid frame — we never request a timestamp past source end.
-            //   clip_b: first D/2 of its source; starts at source_offset, freezes
-            //     before the cut, then advances from the cut to zone_end.
-            let clip_a_source_ts = (clip_a.source_offset + clip_a.duration - half_d + local_blend)
-                .clamp(
-                    clip_a.source_offset,
-                    (clip_a.source_offset + clip_a.duration - ONE_FRAME).max(clip_a.source_offset),
-                )
-                .max(0.0);
-            let clip_b_source_ts = (clip_b.source_offset + (local_blend - half_d).max(0.0))
-                .clamp(
-                    clip_b.source_offset,
-                    (clip_b.source_offset + clip_b.duration - ONE_FRAME).max(clip_b.source_offset),
-                )
-                .max(0.0);
+            // Source timestamps: both clips play at their natural timeline
+            // positions right through the zone — clip_a from D/2 before its
+            // out-point to D/2 past it, clip_b from D/2 before its in-point to D/2
+            // past it. Neither picture freezes while the other moves, and both are
+            // continuous with their own playback on either side of the zone.
+            //
+            // The D/2 past each clip's trim is a handle: material the clip holds
+            // but does not show on the timeline. A decoder on a source that has no
+            // material there (clip_a ending at the end of its file, clip_b starting
+            // at frame 0) holds its last/first frame for that part of the zone.
+            let clip_a_source_ts =
+                (clip_a.source_offset + clip_a.duration + (t - clip_a_end)).max(0.0);
+            let clip_b_source_ts = (clip_b.source_offset + (t - clip_a_end)).max(0.0);
 
             let dist = (t - clip_a_end).abs();
             if best.as_ref().is_none_or(|(best_dist, _)| dist < *best_dist) {

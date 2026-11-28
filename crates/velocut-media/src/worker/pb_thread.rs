@@ -31,13 +31,21 @@ use super::types::PlaybackCmd;
 /// Continuing from the alpha of the frame that is actually on screen keeps the
 /// motion monotonic. `last_alpha <= 0.0` means no outgoing blend frame was ever
 /// produced, so the nominal midpoint is the right start.
+///
+/// The carried value is floored at the nominal midpoint: an outgoing half that
+/// EOF'd early (a short clip, a decoder that only yielded a frame or two) can
+/// carry an alpha well before the cut, and starting the incoming half from there
+/// makes it reach 1.0 *past* the end of the zone — where the UI has already moved
+/// on, so the tail of the effect is truncated and the seam visibly jumps. The
+/// blend already runs at the zone's own rate (the primary decoder is burned to
+/// the playhead), so a start behind the midpoint buys nothing but that truncation.
 pub(super) fn incoming_alpha_start(nominal: f32, last_alpha: f32) -> f32 {
     if !last_alpha.is_finite() || last_alpha <= 0.0 {
         return nominal;
     }
     // Never hand over a finished blend: 1.0 would make the incoming half a
     // one-frame no-op and drop the effect early.
-    last_alpha.clamp(0.0, 0.999)
+    last_alpha.clamp(nominal.clamp(0.0, 0.999), 0.999)
 }
 
 /// Whether an incoming-half StartBlend continues the *same transition zone*
@@ -134,16 +142,16 @@ fn preopen_decoder_b(blend: &mut ActiveBlend, primary_size: Option<(u32, u32)>) 
 /// start and let the per-frame burn park it exactly where this half begins.
 fn prepare_tail_decoder(
     path: &std::path::PathBuf,
-    zone_start_ts: f64,
+    cut_ts: f64,
     aspect: f32,
     primary_size: Option<(u32, u32)>,
 ) -> Option<LiveDecoder> {
     let t = Instant::now();
-    match LiveDecoder::open(path, zone_start_ts, aspect, None, primary_size) {
+    match LiveDecoder::open(path, cut_ts, aspect, None, primary_size) {
         Ok(mut db) => {
-            db.skip_until_pts = db.ts_to_pts(zone_start_ts);
+            db.skip_until_pts = db.ts_to_pts(cut_ts);
             crate::media_log!(
-                "[pb] tail decoder prepared in {}ms (zone_start={zone_start_ts:.3}, skip_until_pts={})",
+                "[pb] tail decoder prepared in {}ms (cut_ts={cut_ts:.3}, skip_until_pts={})",
                 t.elapsed().as_millis(),
                 db.skip_until_pts
             );
@@ -347,14 +355,6 @@ impl PbThread {
                                     outgoing_frames
                                 );
                                 spec.alpha_start = carried;
-                                // Carrying the start must not shorten the fade: this
-                                // half still has to reach alpha 1.0 at the end of the
-                                // zone, so stretch the slope instead of losing the
-                                // last 10% of the dissolve to the earlier start.
-                                if carried < 0.999 {
-                                    let half = spec.duration as f64 / 2.0;
-                                    spec.duration = (half / (1.0 - carried as f64)) as f32;
-                                }
                             }
                         } else if !same_zone {
                             crate::media_log!(
@@ -479,16 +479,17 @@ impl PbThread {
                         }
                         // Outgoing half: prepare the *incoming* half's tail decoder
                         // now, while a whole half-transition remains to burn it in.
+                        // It is parked on the CUT, not on the zone start: both clips
+                        // play at their natural positions across the zone, so the
+                        // outgoing clip's material at the cut is its out-point — the
+                        // frame the incoming half's b-side starts on.
                         if tail_db.is_none() {
                             if let Some(b) = blend.as_ref().filter(|b| !b.spec.invert_ab) {
                                 let primary_size =
                                     decoder.as_ref().map(|(_, d)| (d.out_w, d.out_h));
-                                tail_db = prepare_tail_decoder(
-                                    &path,
-                                    b.spec.blend_start_ts,
-                                    b.aspect,
-                                    primary_size,
-                                );
+                                let cut_ts = b.spec.blend_start_ts + b.spec.duration as f64 / 2.0;
+                                tail_db =
+                                    prepare_tail_decoder(&path, cut_ts, b.aspect, primary_size);
                             }
                         }
                         continue;
@@ -1215,12 +1216,10 @@ impl PbThread {
                                 if let Some(b) = blend.as_ref().filter(|b| !b.spec.invert_ab) {
                                     let primary_size =
                                         decoder.as_ref().map(|(_, d)| (d.out_w, d.out_h));
-                                    tail_db = prepare_tail_decoder(
-                                        &path,
-                                        b.spec.blend_start_ts,
-                                        b.aspect,
-                                        primary_size,
-                                    );
+                                    let cut_ts =
+                                        b.spec.blend_start_ts + b.spec.duration as f64 / 2.0;
+                                    tail_db =
+                                        prepare_tail_decoder(&path, cut_ts, b.aspect, primary_size);
                                 }
                             }
                         }
@@ -1358,8 +1357,10 @@ mod handoff_tests {
     fn continues_from_the_frame_that_is_already_on_screen() {
         // Frames ran a little ahead of the cut: keep going, don't rewind.
         assert!((incoming_alpha_start(0.5, 0.58) - 0.58).abs() < 1e-6);
-        // Frames lagged behind the cut: same rule, no forward snap either.
-        assert!((incoming_alpha_start(0.5, 0.42) - 0.42).abs() < 1e-6);
+        // Frames lagged behind the cut: the carried alpha is floored at the
+        // nominal midpoint instead of rewinding the effect, and the blend keeps the
+        // zone's own slope (a stretched slope compressed the rest of the fade).
+        assert!((incoming_alpha_start(0.5, 0.42) - 0.5).abs() < 1e-6);
     }
 
     #[test]

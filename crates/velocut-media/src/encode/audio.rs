@@ -264,29 +264,16 @@ impl AudioEncState {
 /// encoder is slow enough that the packet loop's send_packet/receive_frame
 /// interleaving leaves the resampler partially filled at clip_end, and without
 /// this flush those samples are silently discarded.
-/// Gate applied around a cut, matching playback's `audio_module::FADE_SECS`.
+/// Equal-power gains `(outgoing, incoming)` for blend factor `alpha`.
 ///
-/// Playback keeps each clip at full level and only gates the cut itself: the
-/// outgoing sink ramps out over the last 40 ms, the incoming sink fades in over
-/// its first 40 ms. That is short enough to be inaudible as a level dip and long
-/// enough to hide any zero-crossing or DC step, which is why a hard swap of two
-/// non-silent halves clicks. Export has to use the same shape or a rendered
-/// transition sounds ducked relative to the preview.
-pub(super) const CUT_FADE_SECS: f64 = 0.040;
-
-/// Gains `(outgoing, incoming)` for a sample `offset_from_cut` samples from the
-/// cut. Negative = before the cut (outgoing side), positive = after it.
-/// Full level everywhere except the 40 ms gate straddling the cut.
-pub(super) fn cut_gate(offset_from_cut: i64, audio_rate: i32) -> (f32, f32) {
-    let fade = (CUT_FADE_SECS * audio_rate as f64).round().max(1.0);
-    if offset_from_cut < 0 {
-        // Outgoing side: full level until the final 40 ms, then ramp to silence.
-        let remaining = (-offset_from_cut) as f64;
-        ((remaining / fade).clamp(0.0, 1.0) as f32, 0.0)
-    } else {
-        // Incoming side: ramp up over the first 40 ms, then full level.
-        (0.0, (offset_from_cut as f64 / fade).clamp(0.0, 1.0) as f32)
-    }
+/// A transition is a real crossfade — both clips are decoded across the whole
+/// zone — so the hand-over runs for the zone's full length instead of swapping
+/// at the cut. Equal power keeps `out² + in² == 1`, so the dissolve neither dips
+/// (which a pair of ramps to silence did: a ~40 ms hole at the cut) nor bumps
+/// when the two sources are unrelated.
+pub(super) fn equal_power_gains(alpha: f32) -> (f32, f32) {
+    let theta = alpha.clamp(0.0, 1.0) as f64 * std::f64::consts::FRAC_PI_2;
+    (theta.cos() as f32, theta.sin() as f32)
 }
 
 pub(super) fn flush_audio_resampler(

@@ -769,10 +769,15 @@ fn build_blend_spec(
     // Transition is centered on the cut: blend starts d_eff/2 before clip_a ends.
     let blend_start_ts = (clip.source_offset + clip.duration - d_eff / 2.0).max(0.0);
 
+    // The incoming clip plays at its natural position through the zone too, so its
+    // secondary decoder starts d_eff/2 before its in-point (its pre-roll). Without
+    // that handle its picture sat frozen for the whole first half of the blend.
+    let pre_roll = (d_eff / 2.0).min(next_clip.source_offset.max(0.0));
+
     Some(PlaybackTransitionSpec {
         clip_b_id: next_clip.media_id,
         clip_b_path: next_lib.path.clone(),
-        clip_b_source_start: next_clip.source_offset,
+        clip_b_source_start: next_clip.source_offset - pre_roll,
         blend_start_ts,
         duration: d_eff as f32,
         kind: tr.kind.kind,
@@ -864,8 +869,12 @@ fn build_incoming_blend_spec(
     // jump at the start of the clip_b blend half (circle size pop for iris, etc.).
     let alpha_start = 0.5_f32;
 
-    // Secondary decoder: clip_a's tail, starting at the last half_d of clip_a's source.
-    let clip_a_tail = (clip_a.source_offset + clip_a.duration - half_d).max(0.0);
+    // Secondary decoder: clip_a at its natural position, which at the cut is its
+    // out-point plus however far playback has run into clip_b. Starting at the
+    // last half_d of its source instead rewound clip_a by half_d at the cut, so the
+    // picture jumped back exactly at the seam. It rides into clip_a's post-roll
+    // from there (the handle the crossfade uses).
+    let clip_a_tail = (clip_a.source_offset + clip_a.duration + elapsed).max(0.0);
 
     Some(PlaybackTransitionSpec {
         clip_b_id: clip_a.media_id, // secondary = clip_a tail

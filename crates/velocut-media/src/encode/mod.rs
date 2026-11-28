@@ -579,15 +579,15 @@ fn run_encode(
             None
         };
 
-        // A transition is a zone of `transition_secs` centred on the cut, so it
-        // takes half its length from each side — the model the preview, the zone
-        // math and the timeline badge all use. Each half therefore needs D/2 of
-        // material, which is why the clamp is 2 × the shorter neighbour: without
-        // it, a 3s transition on a 1s clip decoded past the end of the source.
-        // The clamp lives in core (`TransitionType::clamped_secs`) so this site,
-        // the preview zone math and the SetTransition handler all stay in
-        // agreement — diverging here would make export blend different spans
-        // than the timeline view shows.
+        // A transition is a zone of `transition_secs` centred on the cut in which
+        // both clips keep playing at their natural timeline positions — the model
+        // the preview, the zone math and the timeline badge all use. Each side
+        // therefore needs D of material (D/2 inside its trim plus D/2 of handle),
+        // which is why the clamp is 2 × the shorter neighbour: without it a 3s
+        // transition on a 1s clip decoded past the end of the source. The clamp
+        // lives in core (`TransitionType::clamped_secs`) so this site, the preview
+        // zone math and the SetTransition handler all stay in agreement — diverging
+        // here would make export blend different spans than the timeline shows.
         let transition_secs: f64 = transition_entry
             .map(|t| {
                 let next_dur = spec
@@ -635,11 +635,14 @@ fn run_encode(
         if let Some(entry) = transition_entry {
             let next_clip = &spec.clips[clip_idx + 1];
 
+            // The outgoing clip's contribution is D long: D/2 of trimmed material
+            // up to the cut, then its post-roll after it. That handle is what keeps
+            // the outgoing picture moving through the second half of the zone.
             let tail_spec = ClipSpec {
                 path: clip.path.clone(),
                 timeline_start: effective.timeline_start + effective.duration,
                 source_offset: effective.source_offset + effective.duration,
-                duration: half_transition_secs,
+                duration: transition_secs,
                 volume: clip.volume,
                 skip_audio: clip.skip_audio,
                 fade_in_secs: 0.0,
@@ -648,11 +651,16 @@ fn run_encode(
                 fade_out_end_secs: 0.0,
                 filter: clip.filter.clone(), // inherit the outgoing clip's filter
             };
+            // The incoming clip runs from D/2 before its in-point (its pre-roll)
+            // to D/2 after it, so it too keeps moving for the whole zone. A clip
+            // that starts at the beginning of its source has no pre-roll and holds
+            // its first frame until the cut (`blend_indices` handles the shortfall).
+            let pre_roll = half_transition_secs.min(next_clip.source_offset.max(0.0));
             let head_spec = ClipSpec {
                 path: next_clip.path.clone(),
-                timeline_start: next_clip.timeline_start,
-                source_offset: next_clip.source_offset,
-                duration: half_transition_secs,
+                timeline_start: next_clip.timeline_start - pre_roll,
+                source_offset: next_clip.source_offset - pre_roll,
+                duration: half_transition_secs + pre_roll,
                 volume: next_clip.volume,
                 skip_audio: next_clip.skip_audio,
                 fade_in_secs: 0.0,

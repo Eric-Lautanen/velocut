@@ -31,7 +31,7 @@ use velocut_core::filters::FilterParams;
 use velocut_core::media_types::MediaResult;
 use velocut_core::transitions::VideoTransition;
 
-use super::audio::{cut_gate, fade_gain, flush_audio_resampler, AudioEncState};
+use super::audio::{equal_power_gains, fade_gain, flush_audio_resampler, AudioEncState};
 use super::hw::{upload_frame_to_hw, HwBackend};
 use super::{ClipSpec, EncodeSpec, AUDIO_RATE, PROGRESS_INTERVAL};
 
@@ -982,32 +982,44 @@ pub(super) fn decode_clip_audio(clip: &ClipSpec) -> Result<(Vec<f32>, Vec<f32>),
 
 // ── Centred transition math ───────────────────────────────────────────────────
 //
-// Export renders a transition the same way the preview does: a zone of `D`
-// seconds centred on the cut, taking D/2 from each side. Each half therefore
-// only has D/2 seconds of material, so the blend holds:
+// A transition renders the way it previews: a zone of `D` seconds centred on
+// the cut in which BOTH clips play at their natural timeline positions. The
+// outgoing clip runs from D/2 before its out-point to D/2 past it, the incoming
+// clip from D/2 before its in-point to D/2 past it, so each side brings `D` of
+// material and both keep moving for the whole zone.
 //
-//   output frames 0 .. n/2   — outgoing half plays, incoming half holds its first frame
-//   output frames n/2 .. n   — outgoing half holds its last frame, incoming half plays
-//
-// Keeping this identical to `clip_query::active_transition_at` is what makes an
-// exported transition look like what the timeline showed.
+// Material outside a clip's trim — post-roll after the outgoing clip's
+// out-point, pre-roll before the incoming clip's in-point — is what a crossfade
+// has always used. When a source has none (the outgoing clip ends at the end of
+// its file, or the incoming one starts at frame 0) that side holds its last/first
+// frame for the part of the zone it cannot cover, which is the only honest option.
+// Holding one side for a whole half *by construction* is what made a rendered
+// transition judder: the incoming picture sat frozen for D/2, then the outgoing
+// one froze while it jumped into motion.
 
-/// Source frame of each half that drives output frame `i` of a centred blend.
+/// Source frame of each side that drives output frame `i` of a blend.
 ///
 /// `n` is the total number of blend frames, `tail_len`/`head_len` the number of
-/// decoded frames available per half. Returns `None` when either half is empty.
-pub(super) fn centred_blend_indices(
+/// decoded frames available per side and `head_lead` how many frames of the
+/// incoming clip's material sit before the cut. Returns `None` when either side
+/// is empty.
+pub(super) fn blend_indices(
     i: usize,
     n: usize,
     tail_len: usize,
     head_len: usize,
+    head_lead: usize,
 ) -> Option<(usize, usize)> {
     if tail_len == 0 || head_len == 0 || n == 0 {
         return None;
     }
     let half = n / 2;
     let tail_idx = i.min(tail_len - 1);
-    let head_idx = i.saturating_sub(half).min(head_len - 1);
+    // The incoming side's material starts `head_lead` frames before the cut; with
+    // less pre-roll than D/2 it holds its first available frame until the cut.
+    let head_idx = i
+        .saturating_sub(half.saturating_sub(head_lead.min(half)))
+        .min(head_len - 1);
     Some((tail_idx, head_idx))
 }
 
@@ -1042,22 +1054,23 @@ pub(super) fn apply_transition(
 
     let samples_per_frame_f = AUDIO_RATE as f64 / spec.fps as f64;
 
-    // Each half carries D/2 seconds of material, and the blend as a whole lasts
-    // the full D — the same span the preview's centred zone covers.
-    let n = ((tail_spec.duration * 2.0) * spec.fps as f64)
-        .round()
-        .max(1.0) as usize;
+    // The blend lasts the full D — the same span the preview's zone covers — and
+    // each side was decoded with D of its own material to cover it.
+    let n = (tail_spec.duration * spec.fps as f64).round().max(1.0) as usize;
     if tail_frames.is_empty() || head_frames.is_empty() {
         return Ok(out_frame_idx);
     }
+
+    // How much of the incoming clip's material sits before the cut: its pre-roll.
+    // `head_spec` runs from (in-point − pre-roll) to (in-point + D/2).
+    let head_lead_secs = (head_spec.duration - tail_spec.duration / 2.0).max(0.0);
+    let head_lead_frames = (head_lead_secs * spec.fps as f64).round() as usize;
+    let head_lead_samples = (head_lead_secs * AUDIO_RATE as f64).round() as usize;
 
     let w = spec.width as usize;
     let h = spec.height as usize;
     let _uv_w = w / 2;
     let _uv_h = h / 2;
-    // Output sample offset of the blend's second half, in the head half's own
-    // audio timebase.
-    let head_sample_offset = ((n / 2) as f64 * samples_per_frame_f).round() as usize;
     let ost_tb = octx.stream(0).unwrap().time_base();
 
     for i in 0..n {
@@ -1067,7 +1080,7 @@ pub(super) fn apply_transition(
 
         let alpha = velocut_core::transitions::helpers::frame_alpha(i, n);
         let Some((tail_idx, head_idx)) =
-            centred_blend_indices(i, n, tail_frames.len(), head_frames.len())
+            blend_indices(i, n, tail_frames.len(), head_frames.len(), head_lead_frames)
         else {
             return Ok(out_frame_idx);
         };
@@ -1115,30 +1128,29 @@ pub(super) fn apply_transition(
 
         let sample_start = (i as f64 * samples_per_frame_f).round() as usize;
         let sample_end = ((i + 1) as f64 * samples_per_frame_f).round() as usize;
-        let first_half = i < n / 2;
-        // Each half's audio covers D/2 seconds only, so it is indexed from its own
-        // start while that half is the one playing. The other half stays silent
-        // rather than holding a sample — a held sample is a DC offset.
         let tail_last = tail_audio_l.len().saturating_sub(1);
         let head_last = head_audio_l.len().saturating_sub(1);
+        let total_samples = ((n as f64) * samples_per_frame_f).max(1.0);
 
         for s in sample_start..sample_end {
-            let (t_l, t_r) = if first_half && !tail_audio_l.is_empty() {
+            // Per-sample alpha, so the crossfade is a continuous ramp rather than
+            // a per-frame staircase of gain steps.
+            let alpha = ((s as f64 + 0.5) / total_samples).clamp(0.0, 1.0) as f32;
+            let (gain_out, gain_in) = equal_power_gains(alpha);
+            let (t_l, t_r) = if tail_audio_l.is_empty() {
+                (0.0, 0.0)
+            } else {
                 let idx = s.min(tail_last);
                 (tail_audio_l[idx], tail_audio_r[idx])
-            } else {
-                (0.0, 0.0)
             };
-            let (h_l, h_r) = if !first_half && !head_audio_l.is_empty() {
-                let idx = s.saturating_sub(head_sample_offset).min(head_last);
+            // The incoming side is read `head_lead_samples` behind its own start
+            // and holds its first sample until it reaches the cut.
+            let (h_l, h_r) = if head_audio_l.is_empty() {
+                (0.0, 0.0)
+            } else {
+                let idx = s.saturating_sub(head_lead_samples).min(head_last);
                 (head_audio_l[idx], head_audio_r[idx])
-            } else {
-                (0.0, 0.0)
             };
-            // Level matches playback: full across each half, with only the 40 ms
-            // gate around the cut. Ramping across a whole half made an exported
-            // transition sound ducked and stepping 0.707/0.707 at the cut clicks.
-            let (gain_out, gain_in) = cut_gate(s as i64 - head_sample_offset as i64, AUDIO_RATE);
             audio_state
                 .fifo
                 .left
@@ -1169,90 +1181,79 @@ pub(super) fn apply_transition(
 
 #[cfg(test)]
 mod centred_transition_tests {
-    use super::centred_blend_indices;
-    use crate::encode::audio::cut_gate;
+    use super::blend_indices;
+    use crate::encode::audio::equal_power_gains;
 
     #[test]
-    fn outgoing_half_plays_then_holds() {
-        // 20 output frames (10 per half), 10 tail frames, 10 head frames.
-        let (t0, h0) = centred_blend_indices(0, 20, 10, 10).unwrap();
-        assert_eq!(
-            (t0, h0),
-            (0, 0),
-            "blend must start on both clips' first tail/head frame"
-        );
-
-        let (t9, h9) = centred_blend_indices(9, 20, 10, 10).unwrap();
-        assert_eq!(
-            (t9, h9),
-            (9, 0),
-            "incoming half holds frame 0 until the cut"
-        );
-
-        let (t10, h10) = centred_blend_indices(10, 20, 10, 10).unwrap();
-        assert_eq!(
-            (t10, h10),
-            (10 - 1, 0),
-            "tail holds its last frame at the cut"
-        );
+    fn both_sides_advance_for_the_whole_blend() {
+        // D = 2 s at 30 fps → 60 frames, 30 per half. With D of material each, the
+        // incoming clip's pre-roll is the full half, so frame i reads frame i on
+        // both sides: neither picture freezes anywhere in the zone.
+        let n = 60;
+        let half = 30;
+        for i in [0, 15, 29, 30, 45, 59] {
+            let (t, h) = blend_indices(i, n, 60, 60, half).unwrap();
+            assert_eq!((t, h), (i, i), "frame {i} must advance both sides");
+        }
     }
 
     #[test]
-    fn incoming_half_starts_at_the_cut_and_plays_out() {
-        let (t15, h5) = centred_blend_indices(15, 20, 10, 10).unwrap();
-        // Second half index 5 → head frame 5, tail frozen on its last frame.
-        assert_eq!((t15, h5), (9, 5));
-
-        let (t19, h9) = centred_blend_indices(19, 20, 10, 10).unwrap();
-        assert_eq!(
-            (t19, h9),
-            (9, 9),
-            "blend must end on the incoming clip's last head frame"
-        );
+    fn without_preroll_only_the_incoming_side_holds_until_the_cut() {
+        // The incoming clip starts on its source's first frame: it has no earlier
+        // material, so it holds that frame until the cut and then plays its half.
+        let n = 20;
+        let (t9, h9) = blend_indices(9, n, 20, 10, 0).unwrap();
+        assert_eq!((t9, h9), (9, 0), "incoming holds frame 0 before the cut");
+        let (t10, h10) = blend_indices(10, n, 20, 10, 0).unwrap();
+        assert_eq!((t10, h10), (10, 0), "and starts moving at the cut");
+        let (t19, h19) = blend_indices(19, n, 20, 10, 0).unwrap();
+        assert_eq!((t19, h19), (19, 9), "and plays out its half by zone end");
     }
 
     #[test]
-    fn holds_clamp_instead_of_panicking_when_a_half_is_short() {
+    fn short_halves_clamp_instead_of_panicking() {
         // A decode that yielded fewer frames than requested must not index out
         // of bounds — it holds the last frame it has.
-        assert_eq!(centred_blend_indices(18, 20, 3, 2).unwrap(), (2, 1));
-        assert_eq!(centred_blend_indices(19, 20, 1, 1).unwrap(), (0, 0));
+        assert_eq!(blend_indices(18, 20, 3, 2, 0).unwrap(), (2, 1));
+        assert_eq!(blend_indices(19, 20, 1, 1, 0).unwrap(), (0, 0));
+        assert_eq!(blend_indices(19, 20, 20, 20, 99).unwrap(), (19, 19));
     }
 
     #[test]
-    fn empty_half_reports_no_blend() {
-        assert_eq!(centred_blend_indices(0, 20, 0, 10), None);
-        assert_eq!(centred_blend_indices(0, 20, 10, 0), None);
-        assert_eq!(centred_blend_indices(0, 0, 10, 10), None);
+    fn empty_side_reports_no_blend() {
+        assert_eq!(blend_indices(0, 20, 0, 10, 10), None);
+        assert_eq!(blend_indices(0, 20, 10, 0, 10), None);
+        assert_eq!(blend_indices(0, 0, 10, 10, 10), None);
+    }
+
+    /// `equal_power_gains` with a float tolerance: `cos(π/2)` is ~6e-17, not zero.
+    fn assert_gains(got: (f32, f32), want: (f32, f32)) {
+        assert!(
+            (got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6,
+            "got {got:?}, want {want:?}"
+        );
     }
 
     #[test]
-    fn audio_is_full_level_away_from_the_cut() {
-        let rate: i32 = 44_100;
-        let rate_i = rate as i64;
-        // Well before the cut: outgoing at unity, incoming silent.
-        assert_eq!(cut_gate(-rate_i / 2, rate), (1.0, 0.0));
-        // Well after it: incoming at unity, outgoing silent.
-        assert_eq!(cut_gate(rate_i / 2, rate), (0.0, 1.0));
-    }
+    fn audio_crossfades_over_the_whole_zone() {
+        // Endpoints: outgoing alone at zone start, incoming alone at zone end.
+        assert_gains(equal_power_gains(0.0), (1.0, 0.0));
+        assert_gains(equal_power_gains(1.0), (0.0, 1.0));
 
-    #[test]
-    fn audio_gate_straddles_the_cut() {
-        let rate: i32 = 44_100;
-        // Just inside the 40 ms window on either side: halfway through the ramp.
-        let half = (rate as f64 * 0.020).round() as i64;
-        let (out, inc) = cut_gate(-half, rate);
-        assert!((out - 0.5).abs() < 0.02, "outgoing {out}");
-        assert_eq!(inc, 0.0);
-        let (out, inc) = cut_gate(half, rate);
-        assert_eq!(out, 0.0);
-        assert!((inc - 0.5).abs() < 0.02, "incoming {inc}");
-    }
+        // Mid-zone both are audible at equal power, including at the cut itself —
+        // the dissolve never falls into a hole (the old gate took both to zero
+        // there, which was audible as a dropout).
+        let (out, inc) = equal_power_gains(0.5);
+        assert!((out - 0.707).abs() < 0.01, "outgoing {out}");
+        assert!((inc - 0.707).abs() < 0.01, "incoming {inc}");
 
-    #[test]
-    fn audio_gate_is_silent_exactly_at_the_cut() {
-        // The swap itself must be silent on both sides, which is what stops the
-        // click playback avoids with the same 40 ms gate.
-        assert_eq!(cut_gate(0, 44_100), (0.0, 0.0));
+        // Constant power all the way through, and both curves monotonic.
+        let mut last = (1.0_f32, 0.0_f32);
+        for step in 0..=20 {
+            let (out, inc) = equal_power_gains(step as f32 / 20.0);
+            assert!((out * out + inc * inc - 1.0).abs() < 0.01);
+            assert!(out <= last.0 + 1e-6 && inc >= last.1 - 1e-6);
+            last = (out, inc);
+        }
     }
 }
