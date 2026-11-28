@@ -1391,113 +1391,123 @@ fn build_encode_plan(
     state: &velocut_core::state::ProjectState,
     sorted: &[&TimelineClip],
 ) -> Option<(Vec<ClipSpec>, Vec<ClipTransition>, Vec<AudioOverlay>)> {
-    // Only V-row clips (even track_row) drive the sequential video/audio encode.
+    // Video comes from `video_segments`: the same resolver the preview uses, so a
+    // clip on V2 covers the V1 clip under it here exactly as it does on screen,
+    // and the covered clip is encoded as two pieces around the cover rather than
+    // being stacked on top of it in the output.
     //
-    // Two categories of A-row clips must be excluded from this list:
+    // Two categories of A-row clips never appear in the segment list (it only
+    // walks even rows):
     //   1. Extracted-audio clips (odd row + linked_clip_id) — their audio is
     //      already encoded via the paired V-row clip using the A-row's volume.
     //   2. Standalone audio clips (odd row, no linked_clip_id) — these are
-    //      independent audio files dragged to an A-row track.  Including them
-    //      here causes encode_clip to open an audio-only file, find no video
-    //      stream, and abort the entire export with "no video stream in '...'".
-    //      Their audio is handled separately as AudioOverlay entries below.
-    // Also drop clips whose library entry is missing, before any index math:
-    // clip_specs and filtered must stay index-aligned or a transition would be
-    // attached to the wrong cut.
-    let filtered: Vec<&TimelineClip> = sorted
-        .iter()
-        .copied()
-        .filter(|tc| tc.track_row % 2 == 0) // V-row clips only
-        .filter(|tc| state.library.iter().any(|lc| lc.id == tc.media_id))
+    //      independent audio files dragged to an A-row track; their audio is
+    //      handled separately as AudioOverlay entries below.
+    //
+    // Segments whose library entry is missing are dropped before any index math:
+    // the specs and the segment list must stay index-aligned or a transition
+    // would be attached to the wrong cut.
+    let segments: Vec<clip_query::VideoSegment> = clip_query::video_segments(state)
+        .into_iter()
+        .filter(|seg| {
+            clip_query::timeline_clip(state, seg.clip_id)
+                .is_some_and(|tc| clip_query::library_entry_for(state, tc).is_some())
+        })
         .collect();
 
     let mut extracted_overlays: Vec<AudioOverlay> = Vec::new();
 
-    let clip_specs: Vec<ClipSpec> = filtered
+    let clip_specs: Vec<ClipSpec> = segments
         .iter()
-        .copied()
-        .filter_map(|tc| {
-            state
-                .library
-                .iter()
-                .find(|lc| lc.id == tc.media_id)
-                .map(|lc| {
-                    // When audio was extracted to an A-row partner (audio_muted=true),
-                    // use that partner's volume AND fade envelope so adjustments made
-                    // via the 🔊 badge on the A-row clip are reflected in the export.
-                    // For plain clips (audio_muted=false) fall back to the V-row values.
-                    let linked_audio = if tc.audio_muted {
-                        clip_query::linked_audio_clip(state, tc)
-                    } else {
-                        None
-                    };
+        .filter_map(|seg| {
+            let tc = clip_query::timeline_clip(state, seg.clip_id)?;
+            clip_query::library_entry_for(state, tc).map(|lc| {
+                // When audio was extracted to an A-row partner (audio_muted=true),
+                // use that partner's volume AND fade envelope so adjustments made
+                // via the 🔊 badge on the A-row clip are reflected in the export.
+                // For plain clips (audio_muted=false) fall back to the V-row values.
+                let linked_audio = if tc.audio_muted && clip_query::has_live_partner(state, tc) {
+                    clip_query::linked_audio_clip(state, tc)
+                } else {
+                    None
+                };
 
-                    // The V→A link is one-directional: V anchors, but the A row may
-                    // be nudged or trimmed to correct drift. `sync_linked_clip` never
-                    // mirrors A→V, so a diverged window means the preview is playing
-                    // the A clip at its own absolute time while the export would still
-                    // encode the V window. Route that case through the overlay path
-                    // (and silence the V clip) to keep preview and export identical.
-                    let audio_diverged = linked_audio.is_some_and(|ac| {
-                        (ac.start_time - tc.start_time).abs() > AUDIO_WINDOW_EPS
-                            || (ac.duration - tc.duration).abs() > AUDIO_WINDOW_EPS
-                            || (ac.source_offset - tc.source_offset).abs() > AUDIO_WINDOW_EPS
-                    });
-                    if audio_diverged {
-                        if let Some(overlay) =
-                            linked_audio.and_then(|ac| audio_overlay_for(state, ac))
-                        {
+                // The V→A link is one-directional: V anchors, but the A row may
+                // be nudged or trimmed to correct drift. `sync_linked_clip` never
+                // mirrors A→V, so a diverged window means the preview is playing
+                // the A clip at its own absolute time while the export would still
+                // encode the V window. Route that case through the overlay path
+                // (and silence the V clip) to keep preview and export identical.
+                let audio_diverged = linked_audio.is_some_and(|ac| {
+                    (ac.start_time - tc.start_time).abs() > AUDIO_WINDOW_EPS
+                        || (ac.duration - tc.duration).abs() > AUDIO_WINDOW_EPS
+                        || (ac.source_offset - tc.source_offset).abs() > AUDIO_WINDOW_EPS
+                });
+                if audio_diverged {
+                    if let Some(overlay) = linked_audio.and_then(|ac| audio_overlay_for(state, ac))
+                    {
+                        // A covered video clip contributes several segments but
+                        // has one partner, so the overlay is only added once.
+                        let already = extracted_overlays.iter().any(|o| {
+                            o.path == overlay.path
+                                && (o.timeline_start - overlay.timeline_start).abs()
+                                    <= clip_query::ADJACENCY_EPS
+                        });
+                        if !already {
                             extracted_overlays.push(overlay);
                         }
                     }
+                }
 
-                    // A muted V clip is silent in the preview when its partner is
-                    // missing or cannot be resolved; a resolvable in-sync partner is
-                    // encoded through this spec (the content is the same source).
-                    let skip_clip_audio = if tc.audio_muted {
-                        match linked_audio {
-                            None => true,
-                            Some(ac) => {
-                                audio_diverged || clip_query::library_entry_for(state, ac).is_none()
-                            }
+                // A muted V clip is silent in the preview when its partner is
+                // missing or cannot be resolved; a resolvable in-sync partner is
+                // encoded through this spec (the content is the same source).
+                let skip_clip_audio = if tc.audio_muted {
+                    match linked_audio {
+                        None => true,
+                        Some(ac) => {
+                            audio_diverged || clip_query::library_entry_for(state, ac).is_none()
                         }
-                    } else {
-                        false
-                    };
-
-                    let effective_volume = linked_audio.map(|ac| ac.volume).unwrap_or(tc.volume);
-
-                    let (effective_fi, effective_fi_start, effective_fo, effective_fo_end) =
-                        linked_audio
-                            .map(|ac| {
-                                (
-                                    ac.fade_in_secs,
-                                    ac.fade_in_start_secs,
-                                    ac.fade_out_secs,
-                                    ac.fade_out_end_secs,
-                                )
-                            })
-                            .unwrap_or((
-                                tc.fade_in_secs,
-                                tc.fade_in_start_secs,
-                                tc.fade_out_secs,
-                                tc.fade_out_end_secs,
-                            ));
-
-                    ClipSpec {
-                        path: lc.path.clone(),
-                        timeline_start: tc.start_time,
-                        source_offset: tc.source_offset,
-                        duration: tc.duration,
-                        volume: effective_volume,
-                        skip_audio: skip_clip_audio,
-                        fade_in_secs: effective_fi,
-                        fade_in_start_secs: effective_fi_start,
-                        fade_out_secs: effective_fo,
-                        fade_out_end_secs: effective_fo_end,
-                        filter: tc.filter.clone(),
                     }
-                })
+                } else {
+                    false
+                };
+
+                let effective_volume = linked_audio.map(|ac| ac.volume).unwrap_or(tc.volume);
+
+                let (effective_fi, effective_fi_start, effective_fo, effective_fo_end) =
+                    linked_audio
+                        .map(|ac| {
+                            (
+                                ac.fade_in_secs,
+                                ac.fade_in_start_secs,
+                                ac.fade_out_secs,
+                                ac.fade_out_end_secs,
+                            )
+                        })
+                        .unwrap_or((
+                            tc.fade_in_secs,
+                            tc.fade_in_start_secs,
+                            tc.fade_out_secs,
+                            tc.fade_out_end_secs,
+                        ));
+
+                ClipSpec {
+                    path: lc.path.clone(),
+                    // The segment's own span: a piece cut by an upper-lane cover
+                    // starts and reads later in its source than the clip does.
+                    timeline_start: seg.start,
+                    source_offset: seg.source_offset,
+                    duration: seg.duration,
+                    volume: effective_volume,
+                    skip_audio: skip_clip_audio,
+                    fade_in_secs: effective_fi,
+                    fade_in_start_secs: effective_fi_start,
+                    fade_out_secs: effective_fo,
+                    fade_out_end_secs: effective_fo_end,
+                    filter: tc.filter.clone(),
+                }
+            })
         })
         .collect();
 
@@ -1506,29 +1516,24 @@ fn build_encode_plan(
     }
 
     // Map TimelineTransitions (UUID-keyed) → ClipTransitions (index-keyed).
-    // Uses position in *filtered* vec, not raw timeline, so A-row clips don't
-    // shift transition indices.
+    // Uses the segment list, so a piece cut out of the middle of a clip never
+    // shifts a transition onto the wrong cut.
     //
     // A transition only exists where two clips on the same video lane actually
-    // meet. A gap, or the next clip being on a different V row, has no shared
-    // boundary — the preview shows a hard cut there (`transition_boundary`), so
-    // the export must not blend across it either.
+    // meet. A gap, a cover from the other lane, or the next clip being on a
+    // different V row has no shared boundary — the preview shows a hard cut there
+    // (`transition_boundary`), so the export must not blend across it either.
     let encode_transitions: Vec<ClipTransition> = state
         .transitions
         .iter()
         .filter_map(|t| {
-            let idx = filtered
-                .iter()
-                .copied()
-                .position(|tc| tc.id == t.after_clip_id)?;
-            let clip_a = filtered.get(idx)?;
-            let clip_b = filtered.get(idx + 1)?;
-            if clip_b.track_row != clip_a.track_row
-                || (clip_b.start_time - (clip_a.start_time + clip_a.duration)).abs()
-                    > clip_query::ADJACENCY_EPS
-            {
-                return None;
-            }
+            let idx = segments.windows(2).position(|pair| {
+                let (a, b) = (&pair[0], &pair[1]);
+                a.clip_id == t.after_clip_id
+                    && b.clip_id != a.clip_id
+                    && b.row == a.row
+                    && (b.start - a.end()).abs() <= clip_query::ADJACENCY_EPS
+            })?;
             Some(ClipTransition {
                 after_clip_index: idx,
                 kind: t.kind.clone(),
@@ -1554,7 +1559,7 @@ fn build_encode_plan(
     let audio_overlays: Vec<AudioOverlay> = sorted
         .iter()
         .copied()
-        .filter(|tc| tc.track_row % 2 == 1 && tc.linked_clip_id.is_none())
+        .filter(|tc| tc.track_row % 2 == 1 && !clip_query::has_live_partner(state, tc))
         .filter_map(|tc| audio_overlay_for(state, tc))
         .chain(extracted_overlays)
         .collect();
@@ -2708,6 +2713,113 @@ mod encode_plan_tests {
         let mut sorted: Vec<&TimelineClip> = state.timeline.iter().collect();
         sorted.sort_unstable_by(|a, b| a.start_time.total_cmp(&b.start_time));
         build_encode_plan(state, &sorted).expect("plan should resolve")
+    }
+
+    #[test]
+    fn plan_mixes_a_clip_whose_link_outlived_its_partner() {
+        let media_id = Uuid::new_v4();
+        let video = Uuid::new_v4();
+        let orphan = Uuid::new_v4();
+        let mut state = ProjectState::default();
+        state.library.push(media(media_id));
+        state.timeline.push(clip(video, 0.0, 5.0, 0, media_id));
+        // An A-row clip whose partner is gone: the id it points at is not in the
+        // timeline, so nothing would encode its audio unless it is an overlay.
+        let mut a = clip(orphan, 0.0, 5.0, 1, media_id);
+        a.linked_clip_id = Some(Uuid::new_v4());
+        state.timeline.push(a);
+
+        let (_, _, overlays) = plan(&state);
+        assert_eq!(overlays.len(), 1, "the orphan must still be heard");
+        assert_eq!(overlays[0].timeline_start, 0.0);
+    }
+
+    #[test]
+    fn plan_leaves_a_real_separated_pair_off_the_overlay_mix() {
+        let media_id = Uuid::new_v4();
+        let video = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+        let mut state = ProjectState::default();
+        state.library.push(media(media_id));
+        state.timeline.push(clip(video, 0.0, 5.0, 0, media_id));
+        state.timeline.push(clip(partner, 0.0, 5.0, 1, media_id));
+        {
+            let v = state.timeline.iter_mut().find(|c| c.id == video).unwrap();
+            v.linked_clip_id = Some(partner);
+            v.audio_muted = true;
+        }
+        state
+            .timeline
+            .iter_mut()
+            .find(|c| c.id == partner)
+            .unwrap()
+            .linked_clip_id = Some(video);
+
+        let (specs, _, overlays) = plan(&state);
+        assert_eq!(
+            overlays.len(),
+            0,
+            "a live pair is encoded through its video clip"
+        );
+        assert_eq!(specs.len(), 1);
+        assert!(
+            !specs[0].skip_audio,
+            "the partner's window is what gets encoded"
+        );
+    }
+
+    #[test]
+    fn plan_cuts_a_covered_clip_around_the_upper_lane() {
+        let media_id = Uuid::new_v4();
+        let under = Uuid::new_v4();
+        let over = Uuid::new_v4();
+        let mut state = ProjectState::default();
+        state.library.push(media(media_id));
+        state.timeline.push(clip(under, 0.0, 10.0, 0, media_id));
+        state.timeline.push(clip(over, 3.0, 2.0, 2, media_id));
+
+        let (specs, transitions, overlays) = plan(&state);
+        assert_eq!(
+            specs.len(),
+            3,
+            "V1 is cut around the V2 cover, not stacked on top of it in the output"
+        );
+        assert_eq!((specs[0].timeline_start, specs[0].duration), (0.0, 3.0));
+        assert_eq!((specs[1].timeline_start, specs[1].duration), (3.0, 2.0));
+        assert_eq!((specs[2].timeline_start, specs[2].duration), (5.0, 5.0));
+        assert_eq!(
+            specs[2].source_offset, 5.0,
+            "the tail of the covered clip reads on from where its head stopped"
+        );
+        assert!(
+            transitions.is_empty(),
+            "a lane cover is a hard cut, not a blend"
+        );
+        assert!(overlays.is_empty());
+    }
+
+    #[test]
+    fn plan_keeps_a_transition_on_the_segment_that_actually_meets_its_neighbour() {
+        let media_id = Uuid::new_v4();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let insert = Uuid::new_v4();
+        let mut state = ProjectState::default();
+        state.library.push(media(media_id));
+        state.timeline.push(clip(a, 0.0, 4.0, 0, media_id));
+        state.timeline.push(clip(b, 4.0, 4.0, 0, media_id));
+        // A V2 insert covers the middle of A: A is now [0,1) + [2,4) on screen.
+        state.timeline.push(clip(insert, 1.0, 1.0, 2, media_id));
+        state.transitions.push(crossfade_after(a));
+
+        let (specs, transitions, _) = plan(&state);
+        assert_eq!(specs.len(), 4);
+        assert_eq!(transitions.len(), 1, "the cut A→B still exists");
+        assert_eq!(
+            transitions[0].after_clip_index, 2,
+            "the transition rides the segment of A that ends where B starts"
+        );
+        assert_eq!(specs[3].timeline_start, 4.0);
     }
 
     fn crossfade_after(id: Uuid) -> TimelineTransition {

@@ -46,23 +46,120 @@ pub fn selected_timeline_clip(state: &ProjectState) -> Option<&TimelineClip> {
 /// that drives what the preview panel decodes or displays must use this
 /// video-row lookup; audio/code paths need an A-row equivalent should add a
 /// sibling helper here rather than reverting to matching any row.
-#[inline]
-pub fn video_clip_at_time(state: &ProjectState, time: f64) -> Option<&TimelineClip> {
-    // Deterministic pick when two covers overlap (e.g. an overlap left by an
-    // undo/redo or a project made before the ripple policy): the LATER-STARTING
-    // clip wins, i.e. the one the user placed "on top". Before this the
-    // winner depended on document order — which clip was dragged onto the
-    // timeline first.
-    state
+/// One visible piece of a video clip.
+///
+/// A clip that an upper lane covers is cut into pieces, so a clip can appear
+/// more than once here. `source_offset` is this piece's own read position: a
+/// piece that starts later in the timeline reads correspondingly later in its
+/// source, so covering a clip's middle never shifts the timing of what plays
+/// before and after the cover.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoSegment {
+    pub clip_id: Uuid,
+    /// Lane the clip lives on (0 = V1, 2 = V2).
+    pub row: usize,
+    /// Timeline position where this piece starts.
+    pub start: f64,
+    pub duration: f64,
+    /// Source-file timestamp this piece starts reading from.
+    pub source_offset: f64,
+}
+
+impl VideoSegment {
+    #[inline]
+    pub fn end(&self) -> f64 {
+        self.start + self.duration
+    }
+}
+
+/// Resolve the picture the timeline actually shows: the non-overlapping video
+/// segments, in start order, with an upper lane laid over a lower one.
+///
+/// V2 sits above V1 (the usual editing convention): a clip on V2 covers the V1
+/// clip under it for exactly its own span, and the V1 clip is cut around the
+/// cover instead of disappearing — the same picture the preview shows and the
+/// export encodes. Within one lane the later-starting clip covers the earlier
+/// one, which is the deterministic tie-break used for legacy overlaps.
+///
+/// This is the single source of truth for "what is on screen when": the preview
+/// lookup, the playback clip selection and `build_encode_plan` all read it, so a
+/// second video lane cannot render one way in the panel and another way in the
+/// exported file.
+pub fn video_segments(state: &ProjectState) -> Vec<VideoSegment> {
+    // Lower lane first, then start order: painting in this order means each new
+    // clip covers what is already laid down.
+    let mut clips: Vec<&TimelineClip> = state
         .timeline
         .iter()
-        .filter(|c| {
-            c.track_row % 2 == 0
-                && !is_extracted_audio_clip(c)
-                && time >= c.start_time
-                && time < c.start_time + c.duration
-        })
-        .max_by(|a, b| a.start_time.total_cmp(&b.start_time))
+        .filter(|c| c.track_row % 2 == 0)
+        .collect();
+    clips.sort_unstable_by(|a, b| {
+        a.track_row
+            .cmp(&b.track_row)
+            .then(a.start_time.total_cmp(&b.start_time))
+    });
+
+    let mut out: Vec<VideoSegment> = Vec::with_capacity(clips.len());
+    for c in clips {
+        let start = c.start_time;
+        let end = c.start_time + c.duration;
+        if end - start <= ADJACENCY_EPS {
+            continue;
+        }
+
+        let mut carved: Vec<VideoSegment> = Vec::with_capacity(out.len() + 1);
+        for seg in out.drain(..) {
+            let seg_end = seg.end();
+            // No overlap with the covering span: keep it whole.
+            if seg_end <= start + ADJACENCY_EPS || seg.start >= end - ADJACENCY_EPS {
+                carved.push(seg);
+                continue;
+            }
+            // The part before the cover survives untouched.
+            if seg.start < start - ADJACENCY_EPS {
+                carved.push(VideoSegment {
+                    duration: start - seg.start,
+                    ..seg
+                });
+            }
+            // The part after the cover survives, reading further into its source.
+            if seg_end > end + ADJACENCY_EPS {
+                carved.push(VideoSegment {
+                    start: end,
+                    duration: seg_end - end,
+                    source_offset: seg.source_offset + (end - seg.start),
+                    ..seg
+                });
+            }
+        }
+        carved.push(VideoSegment {
+            clip_id: c.id,
+            row: c.track_row,
+            start,
+            duration: end - start,
+            source_offset: c.source_offset,
+        });
+        out = carved;
+    }
+
+    out.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+
+/// The visible video segment at `time`, if any.
+#[inline]
+pub fn video_segment_at(state: &ProjectState, time: f64) -> Option<VideoSegment> {
+    video_segments(state)
+        .into_iter()
+        .find(|s| time >= s.start && time < s.end())
+}
+
+#[inline]
+pub fn video_clip_at_time(state: &ProjectState, time: f64) -> Option<&TimelineClip> {
+    // Resolved through `video_segments`, so an upper lane covers a lower one and
+    // the clip reported here is the one whose picture is on screen.
+    let seg = video_segment_at(state, time)?;
+    timeline_clip(state, seg.clip_id)
 }
 
 // ── Library lookups ───────────────────────────────────────────────────────────
@@ -120,6 +217,22 @@ pub fn selected_clip_library_entry(state: &ProjectState) -> Option<&LibraryClip>
 #[inline]
 pub fn is_extracted_audio_clip(clip: &TimelineClip) -> bool {
     clip.track_row % 2 == 1 && clip.linked_clip_id.is_some()
+}
+
+/// True when `clip` is one half of a V↔A pair whose other half still exists.
+///
+/// A link can outlive its partner (an undo that restores only one side, or a
+/// project edited before links were cleaned up). Such a clip must not be treated
+/// as "my audio is carried by my partner" — nothing else encodes or plays it,
+/// so it is handled like a standalone clip everywhere instead.
+pub fn has_live_partner(state: &ProjectState, clip: &TimelineClip) -> bool {
+    let Some(pid) = clip.linked_clip_id else {
+        return false;
+    };
+    state
+        .timeline
+        .iter()
+        .any(|c| c.id == pid && c.linked_clip_id == Some(clip.id))
 }
 
 /// Return the A-row extracted-audio clip linked to `video_clip`, if any.
@@ -385,32 +498,34 @@ pub fn transition_boundary(
 /// V-row clips with `audio_muted = true` are skipped.
 #[inline]
 pub fn active_audio_clip(state: &ProjectState, time: f64) -> Option<&TimelineClip> {
-    // Covers use the same deterministic tie-break as `video_clip_at_time`:
-    // later start wins, never document order.
-    // Extracted A-row first (linked_clip_id present = V↔A pair, not standalone)
+    // Sound follows the picture: the clip whose picture is on screen owns the
+    // sound. A V2 clip covering a V1 clip therefore silences the covered clip's
+    // audio — which is what the export does, since only the covering segment is
+    // encoded. A muted clip hands its audio to its extracted A-row partner (or
+    // to silence when there is no partner).
+    if let Some(video) = video_clip_at_time(state, time) {
+        return if video.audio_muted {
+            linked_audio_clip(state, video)
+        } else {
+            Some(video)
+        };
+    }
+
+    // No picture at `time`: an extracted partner that outlives its video (nudged
+    // or trimmed off its V anchor) is still the reference track and keeps
+    // playing, which is also how the export routes that case (an overlay).
+    // A live pair only — a link left pointing at a deleted partner is an overlay
+    // (see `active_overlay_clips`), not the primary track.
     state
         .timeline
         .iter()
         .filter(|c| {
             matches!(c.track_row, 1 | 3)
-                && c.linked_clip_id.is_some()
+                && has_live_partner(state, c)
                 && c.start_time <= time
                 && time < c.start_time + c.duration
         })
         .max_by(|a, b| a.start_time.total_cmp(&b.start_time))
-        .or_else(|| {
-            // V-row fallback — skip muted clips
-            state
-                .timeline
-                .iter()
-                .filter(|c| {
-                    matches!(c.track_row, 0 | 2)
-                        && !c.audio_muted
-                        && c.start_time <= time
-                        && time < c.start_time + c.duration
-                })
-                .max_by(|a, b| a.start_time.total_cmp(&b.start_time))
-        })
 }
 
 /// Return all *standalone* A-row clips active at `time`.
@@ -426,7 +541,9 @@ pub fn active_overlay_clips(state: &ProjectState, time: f64) -> Vec<&TimelineCli
         .iter()
         .filter(|c| {
             matches!(c.track_row, 1 | 3)
-                && c.linked_clip_id.is_none()
+                // Standalone, or an orphan whose link outlived its partner: both
+                // play additively, and the export mixes them the same way.
+                && !has_live_partner(state, c)
                 && c.start_time <= time
                 && time < c.start_time + c.duration
         })
@@ -922,26 +1039,49 @@ mod tests {
     fn active_overlay_clips_excludes_linked_audio() {
         let mut state = make_state();
         let lib_id = Uuid::new_v4();
+        let video = Uuid::new_v4();
+        let partner = Uuid::new_v4();
         add_lib_clip(&mut state, lib_id, "test", 10.0, ClipType::Video);
-        // Extracted audio clip: odd row, HAS linked_clip_id
-        state.timeline.push(TimelineClip {
-            id: Uuid::new_v4(),
-            media_id: lib_id,
-            start_time: 0.0,
-            duration: 5.0,
-            track_row: 1,
-            source_offset: 0.0,
-            volume: 1.0,
-            linked_clip_id: Some(Uuid::new_v4()), // linked → extracted audio
-            audio_muted: false,
-            fade_in_secs: 0.0,
-            fade_in_start_secs: 0.0,
-            fade_out_secs: 0.0,
-            fade_out_end_secs: 0.0,
-            filter: Default::default(),
-        });
+        add_timeline_clip(&mut state, video, lib_id, 0.0, 5.0, 0);
+        // Extracted audio clip: odd row, linked to a partner that exists.
+        add_timeline_clip(&mut state, partner, lib_id, 0.0, 5.0, 1);
+        {
+            let v = state.timeline.iter_mut().find(|c| c.id == video).unwrap();
+            v.linked_clip_id = Some(partner);
+            v.audio_muted = true;
+        }
+        state
+            .timeline
+            .iter_mut()
+            .find(|c| c.id == partner)
+            .unwrap()
+            .linked_clip_id = Some(video);
+
         let overlays = active_overlay_clips(&state, 2.0);
         assert!(overlays.is_empty());
+    }
+
+    #[test]
+    fn active_overlay_clips_includes_an_orphan_whose_partner_is_gone() {
+        let mut state = make_state();
+        let lib_id = Uuid::new_v4();
+        add_lib_clip(&mut state, lib_id, "test", 10.0, ClipType::Video);
+        // Odd row, points at a clip that is not in the timeline any more. Nothing
+        // else can play it, so it mixes as an overlay — as the export does.
+        let orphan = Uuid::new_v4();
+        add_timeline_clip(&mut state, orphan, lib_id, 0.0, 5.0, 1);
+        state
+            .timeline
+            .iter_mut()
+            .find(|c| c.id == orphan)
+            .unwrap()
+            .linked_clip_id = Some(Uuid::new_v4());
+
+        let overlays = active_overlay_clips(&state, 2.0);
+        assert_eq!(overlays.len(), 1);
+        assert_eq!(overlays[0].id, orphan);
+        // …and it must not also be reported as the primary track.
+        assert!(active_audio_clip(&state, 2.0).is_none());
     }
 
     // ── wav_seek_t ─────────────────────────────────────────────────────────────
@@ -1010,5 +1150,167 @@ mod tests {
 
         let clip = timeline_clip(&state, clip_id).unwrap();
         assert_eq!(wav_seek_t(clip, &lib_with_trim(0.0), 1.0), 0.0);
+    }
+
+    // ── Two video lanes (V2 covers V1) ────────────────────────────────────────
+
+    #[test]
+    fn upper_lane_covers_the_lower_lane() {
+        let mut state = make_state();
+        let lib_id = Uuid::new_v4();
+        let under = Uuid::new_v4();
+        let over = Uuid::new_v4();
+        add_lib_clip(&mut state, lib_id, "test", 20.0, ClipType::Video);
+        add_timeline_clip(&mut state, under, lib_id, 0.0, 10.0, 0);
+        add_timeline_clip(&mut state, over, lib_id, 3.0, 2.0, 2);
+
+        let segs = video_segments(&state);
+        let spans: Vec<(Uuid, f64, f64)> = segs
+            .iter()
+            .map(|s| (s.clip_id, s.start, s.duration))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![(under, 0.0, 3.0), (over, 3.0, 2.0), (under, 5.0, 5.0),],
+            "V2 covers the V1 clip for its own span and leaves it playing either side"
+        );
+        // The tail reads on from where the head stopped: covering a clip's middle
+        // must not shift the timing of what plays after the cover.
+        assert_eq!(segs[2].source_offset, 5.0);
+    }
+
+    #[test]
+    fn cover_keeps_the_covered_clips_source_mapping() {
+        let mut state = make_state();
+        let lib_id = Uuid::new_v4();
+        let under = Uuid::new_v4();
+        add_lib_clip(&mut state, lib_id, "test", 40.0, ClipType::Video);
+        add_timeline_clip(&mut state, under, lib_id, 2.0, 10.0, 0);
+        state
+            .timeline
+            .iter_mut()
+            .find(|c| c.id == under)
+            .unwrap()
+            .source_offset = 1.5;
+        add_timeline_clip(&mut state, Uuid::new_v4(), lib_id, 5.0, 1.0, 2);
+
+        let segs = video_segments(&state);
+        assert_eq!(
+            segs[0].source_offset, 1.5,
+            "the head keeps the clip's offset"
+        );
+        // The cover runs from 5.0 to 6.0, so the tail starts 4s into the source
+        // (6.0 − 2.0) on top of the clip's own 1.5s offset.
+        assert!(
+            (segs[2].source_offset - (1.5 + 4.0)).abs() < 1e-9,
+            "tail source offset was {}",
+            segs[2].source_offset
+        );
+    }
+
+    #[test]
+    fn video_clip_at_time_prefers_the_upper_lane() {
+        let mut state = make_state();
+        let lib_id = Uuid::new_v4();
+        let under = Uuid::new_v4();
+        let over = Uuid::new_v4();
+        add_lib_clip(&mut state, lib_id, "test", 40.0, ClipType::Video);
+        // V1 starts LATER than V2 — before the lanes were resolved, the later
+        // start won and the wrong clip's picture was shown.
+        add_timeline_clip(&mut state, under, lib_id, 5.0, 10.0, 0);
+        add_timeline_clip(&mut state, over, lib_id, 0.0, 20.0, 2);
+
+        assert_eq!(video_clip_at_time(&state, 6.0).unwrap().id, over);
+        assert_eq!(video_clip_at_time(&state, 1.0).unwrap().id, over);
+    }
+
+    #[test]
+    fn same_lane_overlap_shows_the_later_clip() {
+        let mut state = make_state();
+        let lib_id = Uuid::new_v4();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        add_lib_clip(&mut state, lib_id, "test", 40.0, ClipType::Video);
+        add_timeline_clip(&mut state, first, lib_id, 0.0, 10.0, 0);
+        add_timeline_clip(&mut state, second, lib_id, 4.0, 4.0, 0);
+
+        assert_eq!(video_clip_at_time(&state, 5.0).unwrap().id, second);
+        assert_eq!(video_clip_at_time(&state, 9.0).unwrap().id, first);
+        assert_eq!(video_segments(&state).len(), 3);
+    }
+
+    // ── Audio follows the picture ─────────────────────────────────────────────
+
+    #[test]
+    fn active_audio_clip_follows_the_visible_clip() {
+        let mut state = make_state();
+        let lib_id = Uuid::new_v4();
+        let video = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+        let over = Uuid::new_v4();
+        add_lib_clip(&mut state, lib_id, "test", 40.0, ClipType::Video);
+        add_timeline_clip(&mut state, video, lib_id, 0.0, 10.0, 0);
+        add_timeline_clip(&mut state, partner, lib_id, 0.0, 10.0, 1);
+        add_timeline_clip(&mut state, over, lib_id, 3.0, 2.0, 2);
+        {
+            let v = state.timeline.iter_mut().find(|c| c.id == video).unwrap();
+            v.linked_clip_id = Some(partner);
+            v.audio_muted = true;
+        }
+        state
+            .timeline
+            .iter_mut()
+            .find(|c| c.id == partner)
+            .unwrap()
+            .linked_clip_id = Some(video);
+
+        // Outside the cover the extracted partner carries the sound.
+        assert_eq!(active_audio_clip(&state, 1.0).unwrap().id, partner);
+        // Under the cover the picture is V2, so the sound is V2 — the covered
+        // clip's partner must not keep playing over it (the export drops it).
+        assert_eq!(active_audio_clip(&state, 4.0).unwrap().id, over);
+    }
+
+    #[test]
+    fn active_audio_clip_keeps_the_extracted_tail_past_the_video_end() {
+        let mut state = make_state();
+        let lib_id = Uuid::new_v4();
+        let video = Uuid::new_v4();
+        let partner = Uuid::new_v4();
+        add_lib_clip(&mut state, lib_id, "test", 40.0, ClipType::Video);
+        add_timeline_clip(&mut state, video, lib_id, 0.0, 5.0, 0);
+        add_timeline_clip(&mut state, partner, lib_id, 0.0, 8.0, 1);
+        {
+            let v = state.timeline.iter_mut().find(|c| c.id == video).unwrap();
+            v.linked_clip_id = Some(partner);
+            v.audio_muted = true;
+        }
+        state
+            .timeline
+            .iter_mut()
+            .find(|c| c.id == partner)
+            .unwrap()
+            .linked_clip_id = Some(video);
+
+        // No picture after the video ends, but the nudged partner still plays.
+        assert!(video_clip_at_time(&state, 6.0).is_none());
+        assert_eq!(active_audio_clip(&state, 6.0).unwrap().id, partner);
+    }
+
+    #[test]
+    fn active_audio_clip_is_silent_when_the_visible_clip_is_muted_without_a_partner() {
+        let mut state = make_state();
+        let lib_id = Uuid::new_v4();
+        let video = Uuid::new_v4();
+        add_lib_clip(&mut state, lib_id, "test", 10.0, ClipType::Video);
+        add_timeline_clip(&mut state, video, lib_id, 0.0, 5.0, 0);
+        state
+            .timeline
+            .iter_mut()
+            .find(|c| c.id == video)
+            .unwrap()
+            .audio_muted = true;
+
+        assert!(active_audio_clip(&state, 1.0).is_none());
     }
 }
