@@ -82,6 +82,80 @@ pub(super) fn coast_frame_dt(dt_secs: f64) -> f64 {
     dt_secs.clamp(1.0 / 240.0, 0.1)
 }
 
+/// Open the blend's secondary decoder ahead of the transition zone.
+///
+/// `LiveDecoder::open` is not cheap — measured on the dev machine it costs
+/// 125–330 ms warm and ~3 s for the first open in a process (D3D11 device,
+/// codec init, swscale tables). Opening it from the frame loop is where a
+/// lazily-opened `decoder_b` lands, and it lands on the exact frame the zone
+/// opens: frame production stops for the length of the open, the channel
+/// drains, and the first half of the dissolve is shown as a freeze. Doing it
+/// here instead keeps the cost on the StartBlend command, which arrives before
+/// the playhead reaches the zone.
+///
+/// Only the open is paid here; `skip_until_pts` defers the GOP burn to the
+/// incremental path that already runs between primary frames.
+///
+/// No-op when `decoder_b` is already present — a recycled old primary (the
+/// incoming half's clip_a tail) or a decoder pre-opened by the coast bridge.
+fn preopen_decoder_b(blend: &mut ActiveBlend, primary_size: Option<(u32, u32)>) {
+    if blend.decoder_b.is_some() {
+        return;
+    }
+    let db_path = blend.spec.clip_b_path.clone();
+    let db_start = blend.spec.clip_b_source_start;
+    let db_aspect = blend.aspect;
+    let t_db = Instant::now();
+    match LiveDecoder::open(&db_path, db_start, db_aspect, None, primary_size) {
+        Ok(mut db) => {
+            db.skip_until_pts = db.ts_to_pts(db_start);
+            crate::media_log!(
+                "[pb] decoder_b pre-opened in {}ms, lazy burn started (skip_until_pts={}, invert={})",
+                t_db.elapsed().as_millis(),
+                db.skip_until_pts,
+                blend.spec.invert_ab
+            );
+            blend.decoder_b = Some(db);
+        }
+        Err(e) => crate::media_log!("[pb] decoder_b pre-open: {e}"),
+    }
+}
+
+/// Open the *incoming* half's secondary decoder — clip_a from the zone start —
+/// while the outgoing half still has a whole half-transition to run.
+///
+/// The incoming half blends clip_b (its primary) against clip_a from the zone
+/// start. By the time the cut arrives the outgoing primary has decoded well past
+/// that point, so it cannot serve as this side of the blend: recycling it hands
+/// the blend frames a second or two ahead of the playhead and it runs dry before
+/// alpha reaches 1.0, which silently drops the second half of the dissolve.
+/// Opening this decoder when the incoming StartBlend arrives would instead put
+/// an open on the very frame that shows the cut. So open it here at the zone
+/// start and let the per-frame burn park it exactly where this half begins.
+fn prepare_tail_decoder(
+    path: &std::path::PathBuf,
+    zone_start_ts: f64,
+    aspect: f32,
+    primary_size: Option<(u32, u32)>,
+) -> Option<LiveDecoder> {
+    let t = Instant::now();
+    match LiveDecoder::open(path, zone_start_ts, aspect, None, primary_size) {
+        Ok(mut db) => {
+            db.skip_until_pts = db.ts_to_pts(zone_start_ts);
+            crate::media_log!(
+                "[pb] tail decoder prepared in {}ms (zone_start={zone_start_ts:.3}, skip_until_pts={})",
+                t.elapsed().as_millis(),
+                db.skip_until_pts
+            );
+            Some(db)
+        }
+        Err(e) => {
+            crate::media_log!("[pb] tail decoder prepare: {e}");
+            None
+        }
+    }
+}
+
 /// Collect the buffers the UI has handed back, up to the pool cap (anything
 /// beyond it is dropped rather than kept forever after a resolution change).
 fn refill_pool(pool: &mut Vec<Vec<u8>>, recycle_rx: &Receiver<Vec<u8>>) {
@@ -181,6 +255,9 @@ impl PbThread {
         // Opened by PreBuffer, consumed by Start/StartBlend.
         // Burn is advanced incrementally between primary frames.
         let mut prebuffered: Option<(Uuid, LiveDecoder)> = None;
+        // clip_a's tail decoder, prepared during the outgoing half for the
+        // incoming half's `b` side. See `prepare_tail_decoder`.
+        let mut tail_db: Option<LiveDecoder> = None;
         loop {
             if let Some((id, ref mut d)) = decoder {
                 match pb_cmd_rx.try_recv() {
@@ -270,6 +347,14 @@ impl PbThread {
                                     outgoing_frames
                                 );
                                 spec.alpha_start = carried;
+                                // Carrying the start must not shorten the fade: this
+                                // half still has to reach alpha 1.0 at the end of the
+                                // zone, so stretch the slope instead of losing the
+                                // last 10% of the dissolve to the earlier start.
+                                if carried < 0.999 {
+                                    let half = spec.duration as f64 / 2.0;
+                                    spec.duration = (half / (1.0 - carried as f64)) as f32;
+                                }
                             }
                         } else if !same_zone {
                             crate::media_log!(
@@ -290,14 +375,30 @@ impl PbThread {
                         // for a different zone it is simply discarded (and a new
                         // decoder_b is lazy-opened against the new spec).
                         let recycled_decoder_b = if invert && same_zone {
-                            let d = decoder.take().map(|(_, d)| d);
-                            if let Some(ref db) = d {
-                                crate::media_log!("[pb] recycling old primary as decoder_b: last_pts={} (ts≈{:.3}s)",
-                                    db.last_pts, db.pts_to_secs(db.last_pts));
-                            } else {
-                                crate::media_log!("[pb] invert=true but no active decoder to recycle — will lazy-open");
+                            // Prefer the tail decoder prepared during the outgoing
+                            // half: it sits on the zone start, which is where this
+                            // half's b side begins. Only fall back to recycling the
+                            // live primary when there is none (playback started
+                            // inside this half, so nothing was prepared).
+                            match tail_db.take() {
+                                Some(db) => {
+                                    crate::media_log!("[pb] using prepared tail decoder as decoder_b: last_pts={} (ts≈{:.3}s)",
+                                        db.last_pts, db.pts_to_secs(db.last_pts));
+                                    // The live primary is past the cut — drop it.
+                                    decoder.take();
+                                    Some(db)
+                                }
+                                None => {
+                                    let d = decoder.take().map(|(_, d)| d);
+                                    if let Some(ref db) = d {
+                                        crate::media_log!("[pb] recycling old primary as decoder_b: last_pts={} (ts≈{:.3}s)",
+                                            db.last_pts, db.pts_to_secs(db.last_pts));
+                                    } else {
+                                        crate::media_log!("[pb] invert=true but no active decoder to recycle — will lazy-open");
+                                    }
+                                    d
+                                }
                             }
-                            d
                         } else {
                             if invert {
                                 crate::media_log!(
@@ -306,6 +407,7 @@ impl PbThread {
                             }
                             if invert {
                                 decoder.take();
+                                tail_db = None;
                             }
                             None
                         };
@@ -367,31 +469,26 @@ impl PbThread {
                                 }
                             }
                         }
-                        if !invert {
+                        // Pre-open the secondary decoder now (both halves: the
+                        // outgoing half needs clip_b, the incoming half clip_a's
+                        // tail). Leaving it to the frame loop puts the open on
+                        // the first frame of the zone — see `preopen_decoder_b`.
+                        if let Some(ref mut b) = blend {
                             let primary_size = decoder.as_ref().map(|(_, d)| (d.out_w, d.out_h));
-                            if let Some(ref mut b) = blend {
-                                let db_path = b.spec.clip_b_path.clone();
-                                let db_start = b.spec.clip_b_source_start;
-                                let db_aspect = b.aspect;
-                                let t_db = Instant::now();
-                                crate::media_log!("[pb] pre-opening decoder_b for outgoing blend: clip_b_start={db_start:.3}");
-                                match LiveDecoder::open(
-                                    &db_path,
-                                    db_start,
-                                    db_aspect,
-                                    None,
+                            preopen_decoder_b(b, primary_size);
+                        }
+                        // Outgoing half: prepare the *incoming* half's tail decoder
+                        // now, while a whole half-transition remains to burn it in.
+                        if tail_db.is_none() {
+                            if let Some(b) = blend.as_ref().filter(|b| !b.spec.invert_ab) {
+                                let primary_size =
+                                    decoder.as_ref().map(|(_, d)| (d.out_w, d.out_h));
+                                tail_db = prepare_tail_decoder(
+                                    &path,
+                                    b.spec.blend_start_ts,
+                                    b.aspect,
                                     primary_size,
-                                ) {
-                                    Ok(mut db) => {
-                                        db.skip_until_pts = db.ts_to_pts(db_start);
-                                        crate::media_log!("[pb] decoder_b pre-opened in {}ms, lazy burn started (skip_until_pts={})",
-                                            t_db.elapsed().as_millis(), db.skip_until_pts);
-                                        b.decoder_b = Some(db);
-                                    }
-                                    Err(e) => {
-                                        crate::media_log!("[pb] decoder_b pre-open (outgoing): {e}")
-                                    }
-                                }
+                                );
                             }
                         }
                         continue;
@@ -404,6 +501,7 @@ impl PbThread {
                         coast_last_alpha = 0.5;
                         coast_last_primary = None;
                         prebuffered = None;
+                        tail_db = None;
                         continue;
                     }
                     Ok(PlaybackCmd::PreBuffer {
@@ -630,6 +728,38 @@ impl PbThread {
                                             // keep the blend alive and retry next frame.
                                             let db = b.decoder_b.as_ref().unwrap();
                                             crate::media_log!("[blend] decoder_b next_frame returned None, skip_until_pts=0, last_pts={}", db.last_pts);
+                                            // A decoder stops handing out the last frames of a
+                                            // file: at EOF FFmpeg's reorder buffer is dropped
+                                            // without a flush. On this side of the cut the b
+                                            // side is clip_a's tail, so the dissolve runs a
+                                            // frame or two short and dropping the blend there
+                                            // pops to raw clip_b at alpha≈0.85. Holding the
+                                            // final frame the decoder did return over those
+                                            // last few frames keeps the fade continuous.
+                                            let local_t =
+                                                (alpha - b.spec.alpha_start) * b.spec.duration;
+                                            let short_frames = db
+                                                .ts_to_pts(clip_b_start + local_t as f64)
+                                                - db.last_pts;
+                                            let held_b = decoder_b_buf.as_slice();
+                                            if invert
+                                                && (0..=4).contains(&short_frames)
+                                                && held_b.len() == data.len()
+                                            {
+                                                crate::media_log!(
+                                                    "[blend] decoder_b ran {short_frames} frame(s) short — holding its last frame"
+                                                );
+                                                blend_rgba_transition_into(
+                                                    held_b,
+                                                    &data,
+                                                    w,
+                                                    h,
+                                                    alpha,
+                                                    kind,
+                                                    &mut blend_out,
+                                                );
+                                                return Some(());
+                                            }
                                             decoder_b_exhausted = true;
                                         }
                                     }
@@ -728,6 +858,13 @@ impl PbThread {
                         if let Some((_, ref mut pb_dec)) = prebuffered {
                             if pb_dec.skip_until_pts > 0 {
                                 pb_dec.try_advance_burn(10);
+                            }
+                        }
+                        // Same for the incoming half's tail decoder, so it is
+                        // parked on the zone start by the time the cut arrives.
+                        if let Some(db) = tail_db.as_mut() {
+                            if db.skip_until_pts > 0 {
+                                db.try_advance_burn(10);
                             }
                         }
                     }
@@ -907,31 +1044,44 @@ impl PbThread {
                             };
 
                             let prebuilt_db = if was_coasting && invert && same_zone {
-                                let db_path = spec.clip_b_path.clone();
-                                let db_start = spec.clip_b_source_start;
-                                let t_db = Instant::now();
-                                crate::media_log!(
+                                // Reuse the tail decoder prepared at the zone start
+                                // when there is one: it is already parked on this
+                                // half's b position, so the hand-off costs nothing.
+                                // Opening a fresh one here put an open plus a GOP
+                                // burn on the frame that shows the cut.
+                                if let Some(db) = tail_db.take() {
+                                    crate::media_log!(
+                                        "[pb] coast handoff: reusing prepared tail decoder (last_pts={})",
+                                        db.last_pts
+                                    );
+                                    Some(db)
+                                } else {
+                                    let db_path = spec.clip_b_path.clone();
+                                    let db_start = spec.clip_b_source_start;
+                                    let t_db = Instant::now();
+                                    crate::media_log!(
                                     "[pb] pre-opening decoder_b for clip_a tail at {db_start:.3}"
                                 );
-                                match LiveDecoder::open(
-                                    &db_path,
-                                    db_start,
-                                    aspect,
-                                    None,
-                                    preview_size,
-                                ) {
-                                    Ok(mut db) => {
-                                        let tpts = db.ts_to_pts(db_start);
-                                        db.burn_to_pts(tpts);
-                                        crate::media_log!(
-                                            "[pb] decoder_b pre-burn done in {}ms",
-                                            t_db.elapsed().as_millis()
-                                        );
-                                        Some(db)
-                                    }
-                                    Err(e) => {
-                                        crate::media_log!("[pb] decoder_b pre-open: {e}");
-                                        None
+                                    match LiveDecoder::open(
+                                        &db_path,
+                                        db_start,
+                                        aspect,
+                                        None,
+                                        preview_size,
+                                    ) {
+                                        Ok(mut db) => {
+                                            let tpts = db.ts_to_pts(db_start);
+                                            db.burn_to_pts(tpts);
+                                            crate::media_log!(
+                                                "[pb] decoder_b pre-burn done in {}ms",
+                                                t_db.elapsed().as_millis()
+                                            );
+                                            Some(db)
+                                        }
+                                        Err(e) => {
+                                            crate::media_log!("[pb] decoder_b pre-open: {e}");
+                                            None
+                                        }
                                     }
                                 }
                             } else {
@@ -1051,12 +1201,35 @@ impl PbThread {
                                     }
                                 }
                             }
+                            // Same reason as in the active branch: the decoder_b
+                            // open must not land on the first frame of the zone.
+                            // This is the path taken whenever playback is started
+                            // from a stopped state — the common case — where the
+                            // active branch's pre-open never runs.
+                            if let Some(ref mut b) = blend {
+                                let primary_size =
+                                    decoder.as_ref().map(|(_, d)| (d.out_w, d.out_h));
+                                preopen_decoder_b(b, primary_size);
+                            }
+                            if tail_db.is_none() {
+                                if let Some(b) = blend.as_ref().filter(|b| !b.spec.invert_ab) {
+                                    let primary_size =
+                                        decoder.as_ref().map(|(_, d)| (d.out_w, d.out_h));
+                                    tail_db = prepare_tail_decoder(
+                                        &path,
+                                        b.spec.blend_start_ts,
+                                        b.aspect,
+                                        primary_size,
+                                    );
+                                }
+                            }
                         }
                         PlaybackCmd::Stop => {
                             blend = None;
                             held_blend = None;
                             last_blend_alpha = 0.0;
                             coast_last_alpha = 0.5;
+                            tail_db = None;
                             coast_last_primary = None;
                             prebuffered = None;
                         }

@@ -4,6 +4,7 @@ use crate::helpers::clip_query;
 use crate::modules::ThumbnailCache;
 use crate::theme::{ACCENT, DARK_BG_2, DARK_BG_3, DARK_BORDER};
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use uuid::Uuid;
 use velocut_core::commands::EditorCommand;
 use velocut_core::helpers::time::format_time;
 use velocut_core::state::{AspectRatio, ProjectState};
@@ -58,8 +59,15 @@ pub struct PreviewModule {
     pub current_frame: Option<egui::TextureHandle>,
     /// Last successfully decoded frame. Held across ticks so that brief gaps
     /// during clip transitions and scrub decode latency never flash the thumbnail.
-    /// Cleared only when the playhead moves to a region with no timeline clip.
     pub held_frame: Option<egui::TextureHandle>,
+    /// The clip `held_frame` was decoded for.
+    ///
+    /// The held frame is only shown while the playhead is on that same clip: a
+    /// scrub that hops over a hole in the timeline (or a gap between two clips)
+    /// must not flash the *previous* clip's picture on the next one. Keeping the
+    /// buffer alive instead of dropping it on "no clip here" means stepping back
+    /// onto a clip always has something on screen while its decode lands.
+    pub held_media_id: Option<Uuid>,
     /// Pixel size of the video canvas rect as rendered last frame.
     /// Written by ui() before tick_modules() runs so VideoModule::tick() can
     /// pass it to start_playback as forced_size — decoding at panel resolution
@@ -73,6 +81,7 @@ impl PreviewModule {
         Self {
             current_frame: None,
             held_frame: None,
+            held_media_id: None,
             last_canvas_size: None,
         }
     }
@@ -80,6 +89,7 @@ impl PreviewModule {
     pub fn reset(&mut self) {
         self.current_frame = None;
         self.held_frame = None;
+        self.held_media_id = None;
         // Do not clear last_canvas_size — panel size persists across playback resets.
     }
 }
@@ -233,10 +243,13 @@ impl EditorModule for PreviewModule {
                     // never drop back to the thumbnail — we show the last good frame instead.
                     if self.current_frame.is_some() {
                         self.held_frame = self.current_frame.clone();
+                        self.held_media_id = Some(media.id);
                     }
+                    // Only this clip's held frame — see `held_media_id`.
                     let canvas_tex = self
                         .held_frame
                         .as_ref()
+                        .filter(|_| self.held_media_id == Some(media.id))
                         .or_else(|| thumb_cache.get(&media.id));
                     if let Some(tex) = canvas_tex {
                         let [tw, th] = tex.size();
@@ -264,9 +277,12 @@ impl EditorModule for PreviewModule {
                     }
                 }
             } else {
-                // No clip under playhead — clear held_frame so we don't show a
-                // stale frame when the user scrubs to an empty region of the timeline.
-                self.held_frame = None;
+                // No clip under the playhead: paint NO SIGNAL, but keep the last
+                // decoded frame. Clearing it here meant a scrub that crossed a hole
+                // in the timeline — including the sub-second gap between two clips —
+                // wiped the only thing the preview could paint, so the next clip
+                // came up blank until its decode landed. `held_media_id` keeps it
+                // from being shown on a *different* clip in the meantime.
                 painter.text(
                     canvas.center(),
                     egui::Align2::CENTER_CENTER,

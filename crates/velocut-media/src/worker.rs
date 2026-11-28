@@ -140,6 +140,9 @@ impl Drop for MediaWorker {
         let (dummy_tx, _) = bounded::<PlaybackCmd>(1);
         let old_tx = std::mem::replace(&mut self.pb_tx, dummy_tx);
         drop(old_tx);
+        // The PB thread may instead be parked in a blocking frame send, which
+        // the command channel cannot wake — disconnect that too.
+        self.disconnect_playback_frames();
 
         // Now join the PB thread — it should exit within a few ms.
         if let Some(h) = self.pb_thread.take() {
@@ -317,9 +320,11 @@ impl MediaWorker {
 
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        let cancels = self.encode_cancels.lock().unwrap();
-        for flag in cancels.values() {
-            flag.store(true, Ordering::Release);
+        {
+            let cancels = self.encode_cancels.lock().unwrap();
+            for flag in cancels.values() {
+                flag.store(true, Ordering::Release);
+            }
         }
         // Poison-pill the regular scrub thread and the coarse prefetch thread.
         let (lock, cvar) = &*self.frame_req;
@@ -371,6 +376,9 @@ impl MediaWorker {
         let (dummy_tx, _) = bounded::<PlaybackCmd>(1);
         let old_tx = std::mem::replace(&mut self.pb_tx, dummy_tx);
         drop(old_tx);
+        // Same reason as in Drop: a PB thread blocked in a frame send is only
+        // woken by the frame channel going away.
+        self.disconnect_playback_frames();
 
         // Joining is best-effort — if a thread is stuck in an FFmpeg call,
         // we don't want to hang the process.  In practice the poison pills
@@ -387,6 +395,19 @@ impl MediaWorker {
         if let Some(h) = self.pb_thread.take() {
             let _ = h.join();
         }
+    }
+
+    /// Disconnect the playback *frame* channel.
+    ///
+    /// The PB thread is paced by a bounded frame channel: whenever the UI stops
+    /// consuming (pause, reset, app exit) it parks in a blocking `send`. Dropping
+    /// the command channel cannot wake it from there, so joining it would hang
+    /// the UI thread forever. Dropping the receiving half makes that `send`
+    /// return `Err`, which the thread already treats as "shut down".
+    fn disconnect_playback_frames(&mut self) {
+        let (_keep_tx, dummy_rx) = bounded::<PlaybackFrame>(1);
+        let real_rx = std::mem::replace(&mut self.pb_rx, dummy_rx);
+        drop(real_rx);
     }
 
     pub fn probe_clip(&self, id: Uuid, path: PathBuf) {

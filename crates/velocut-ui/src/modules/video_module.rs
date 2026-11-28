@@ -52,6 +52,13 @@ fn recv_gen(
     }
 }
 
+/// How far a playback frame's source timestamp may stray from the playhead and
+/// still be displayed. The pb thread runs a few frames ahead, so the upper bound
+/// is the size of the lookahead the channel is allowed to hold; anything further
+/// ahead waits in the channel (see the note in `poll_playback`) rather than being
+/// thrown away.
+const PB_SYNC_WINDOW: f64 = 0.5;
+
 /// How many playback textures may stay allocated. Playback touches one clip at a
 /// time (transitions included — the frame carries the primary clip's id), so this
 /// only has to cover the clips a session bounced between recently.
@@ -220,9 +227,8 @@ impl VideoModule {
         // and the decoder is rate-limited to UI consumption speed, so this loop
         // typically executes 0-1 iterations per tick.
         if let Some(local_t) = pb_local_t {
-            // Discard frames that are more than 0.5s behind local_t.
-            let too_old_threshold = local_t - 0.5;
-            let too_far_ahead = local_t + 0.5;
+            // Discard frames that are more than PB_SYNC_WINDOW behind local_t.
+            let too_old_threshold = local_t - PB_SYNC_WINDOW;
 
             // Drain any frames that are too old.
             while ctx
@@ -240,39 +246,23 @@ impl VideoModule {
                 }
             }
 
-            // If we have a frame that's too far ahead, try to find a closer one
-            // in the channel (but keep the too-far-ahead one if nothing better).
-            if ctx
-                .cache
-                .pending_pb_frame
-                .as_ref()
-                .map(|f| f.timestamp > too_far_ahead)
-                .unwrap_or(false)
-            {
-                let mut best = ctx.cache.pending_pb_frame.take();
-                loop {
-                    match recv_session_frame(&ctx.media_worker) {
-                        Some(f) => {
-                            if f.timestamp >= too_old_threshold && f.timestamp <= too_far_ahead {
-                                // Found a good frame within window.
-                                ctx.cache.pending_pb_frame = Some(f);
-                                break;
-                            }
-                            if f.timestamp < too_old_threshold {
-                                continue; // still too old, discard
-                            }
-                            // Too far ahead, but maybe closer than current best.
-                            if best.as_ref().is_none_or(|b| f.timestamp < b.timestamp) {
-                                best = Some(f);
-                            }
-                        }
-                        None => {
-                            ctx.cache.pending_pb_frame = best;
-                            break;
-                        }
-                    }
-                }
-            }
+            // A frame that is too far AHEAD is deliberately left in the pending
+            // slot: nothing here drains the channel to look for a "closer"
+            // frame, because there cannot be one. The pb thread sends frames in
+            // timestamp order and its lookahead is bounded by the frame channel,
+            // so the frame taken off the head is always the earliest one alive.
+            //
+            // Draining for a closer frame is not merely pointless, it is what
+            // broke playback: the pb thread decodes as fast as FFmpeg can go and
+            // is paced only by the bounded channel (a blocking `send`), so
+            // emptying that channel without consuming a frame lifts the brake.
+            // Every frame it then releases is further ahead than the one already
+            // held, so the next tick is further ahead still — the decoder races
+            // to the end of the file at decode speed, hits EOF and goes idle
+            // while the playhead is still near the start of the clip, and the
+            // preview freezes for the rest of it. Holding the frame keeps the
+            // channel full, so the decoder blocks until the clock (and with it
+            // the promote gate below) catches up.
         }
 
         // Step 3: promote pending frame when its PTS is within the display window.
@@ -283,10 +273,9 @@ impl VideoModule {
             .map(|f: &PlaybackFrame| {
                 pb_local_t
                     .map(|lt| {
-                        // Both bounds use the same 0.5 s window as the drain
-                        // loop above, so a frame outside it can never promote
-                        // and will have been discarded there already.
-                        f.timestamp >= lt - 0.5 && f.timestamp <= lt + 0.5
+                        // Both bounds use the same window as the discard loop
+                        // above, so a frame outside it can never promote.
+                        f.timestamp >= lt - PB_SYNC_WINDOW && f.timestamp <= lt + PB_SYNC_WINDOW
                     })
                     .unwrap_or(true)
             })

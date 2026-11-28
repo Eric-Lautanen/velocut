@@ -19,6 +19,31 @@ use velocut_core::filters::FilterParams;
 
 use velocut_core::media_types::MediaResult;
 
+/// Move the demuxer to `secs`, landing on the nearest keyframe at or before it.
+///
+/// `Input::seek` calls `avformat_seek_file` with `stream_index = -1`, and with
+/// that index FFmpeg reads the timestamps in AV_TIME_BASE units — **microseconds**
+/// — not in the stream's own time base. Handing it stream-unit pts (or plain
+/// seconds, which is the same mistake a thousand times smaller) asks for a seek to
+/// a few hundred microseconds, i.e. to the head of the file, and FFmpeg happily
+/// does it. Every open then landed on frame 0 and the caller decoded forward to
+/// its timestamp from there: the frozen second at the start of playback, the scrub
+/// that re-walked the file, and the transition's secondary decoder that never
+/// caught up with its zone all came from this. The old call also discarded the
+/// `Result`, so a failed seek was indistinguishable from a successful one.
+///
+/// Seeking to 0 is skipped: there is nothing to skip, and FFmpeg's SetFilePointer
+/// path returns EPERM on Windows.
+fn seek_demuxer(ictx: &mut ffmpeg::format::context::Input, secs: f64) {
+    if !secs.is_finite() || secs <= 0.0 {
+        return;
+    }
+    let us = (secs * 1_000_000.0).round() as i64;
+    if let Err(e) = ictx.seek(us, ..=us) {
+        crate::media_log!("[decode] seek to {secs:.3}s failed: {e}");
+    }
+}
+
 // ── Stateful per-clip decoder ─────────────────────────────────────────────────
 
 pub struct LiveDecoder {
@@ -419,7 +444,7 @@ impl LiveDecoder {
             }
         }
 
-        let _ = ictx.seek(seek_ts, ..=seek_ts);
+        seek_demuxer(&mut ictx, timestamp);
 
         // Make dec_ctx mutable so we can write hw_device_ctx onto the raw
         // AVCodecContext* BEFORE avcodec_open2 is called internally by
@@ -1112,7 +1137,7 @@ pub fn decode_frame(req: DecodeFrameRequest<'_>, tx: &Sender<MediaResult>) -> Re
     // Build codec context in the same block as the stream borrow.
     // Context::from_parameters copies the parameters, so dec_ctx is fully
     // owned after the block — ictx is free for seeking without a second open.
-    let (video_stream_idx, seek_ts, tb_num, tb_den, dec_ctx) = {
+    let (video_stream_idx, _seek_ts, tb_num, tb_den, dec_ctx) = {
         let stream = ictx
             .streams()
             .best(Type::Video)
@@ -1140,12 +1165,9 @@ pub fn decode_frame(req: DecodeFrameRequest<'_>, tx: &Sender<MediaResult>) -> Re
         }
     }
 
-    // [Fix] Guard seek at ts=0: seeking to position 0 returns EPERM on Windows
-    // (the OS rejects a SetFilePointer call FFmpeg makes on the demux path).
-    // decode_one_frame_rgba applies the same guard; decode_frame must too.
-    if seek_ts > 0 {
-        let _ = ictx.seek(seek_ts, ..=seek_ts);
-    }
+    // Timestamp, not pts: `seek_demuxer` converts to the AV_TIME_BASE units
+    // `avformat_seek_file` expects, and skips the seek at 0 (Windows EPERM).
+    seek_demuxer(&mut ictx, timestamp);
     let mut decoder = dec_ctx.decoder().video()?;
 
     let out_fmt = if save_png { Pixel::RGB24 } else { Pixel::RGBA };
@@ -1355,7 +1377,7 @@ fn emit_frame(
 pub fn decode_one_frame_rgba(path: &PathBuf, ts: f64, aspect: f32) -> Result<(Vec<u8>, u32, u32)> {
     let mut ictx = input(path)?;
 
-    let (video_idx, seek_ts, tb_num, tb_den, dec_ctx) = {
+    let (video_idx, _seek_ts, tb_num, tb_den, dec_ctx) = {
         let stream = ictx
             .streams()
             .best(Type::Video)
@@ -1383,10 +1405,8 @@ pub fn decode_one_frame_rgba(path: &PathBuf, ts: f64, aspect: f32) -> Result<(Ve
         }
     }
 
-    // Honour the seek_to_secs invariant: skip seek at ts=0 (Windows EPERM).
-    if seek_ts > 0 {
-        let _ = ictx.seek(seek_ts, ..=seek_ts);
-    }
+    // Seconds, converted inside; the seek is skipped at 0 (Windows EPERM).
+    seek_demuxer(&mut ictx, ts);
 
     let mut decoder = dec_ctx.decoder().video()?;
     let raw_w = decoder.width().max(2);
