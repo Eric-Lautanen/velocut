@@ -38,6 +38,15 @@ pub enum EditorCommand {
         new_start: f64,
         new_row: usize,
     },
+    /// Re-pack a video row once a drag has ended, so the clips stay butt-joined
+    /// in start order (`ProjectState::resequence_row`). `anchor` is the row's
+    /// origin captured before the drag started; `f64::INFINITY` asks for the
+    /// row's own earliest start.
+    SettleSequence {
+        id: Uuid,
+        from_row: usize,
+        anchor: f64,
+    },
     TrimClipStart {
         id: Uuid,
         new_source_offset: f64,
@@ -238,6 +247,11 @@ impl EditorCommand {
                             ));
                         }
                     }
+                }
+            }
+            EditorCommand::SettleSequence { from_row, .. } => {
+                if *from_row > 3 {
+                    return Err("Track row must be 0-3".to_string());
                 }
             }
             EditorCommand::MoveTimelineClip {

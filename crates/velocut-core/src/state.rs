@@ -417,6 +417,12 @@ impl ProjectState {
 
         if !track_end.is_finite() {
             snapped = 0.0; // track is empty — always start at 0
+        } else if lib_clip.clip_type == ClipType::Video {
+            // A video row is a sequence, so a video clip joins the end of it
+            // wherever it is released. Anything else would have to open a gap
+            // in the middle of the row, which is what a drop is never aiming
+            // for — the clip being added is the one that goes last.
+            snapped = track_end;
         } else if (snapped - track_end).abs() < 1.0 {
             snapped = track_end; // butt up directly after previous clip
         }
@@ -692,6 +698,110 @@ impl ProjectState {
                 self.make_room_inner(prow, pstart, pduration, moved, total, false);
             }
         }
+    }
+
+    /// Lay `row` out as a butt-joined sequence, with `dragged` in the slot the
+    /// pointer is over.
+    ///
+    /// The row's clips keep their order except for `dragged`, which lands before
+    /// the first clip whose midpoint lies to the right of `head`. Every clip from
+    /// there on shifts along, so dragging the last clip between the first two
+    /// bumps the second one over and dragging the second clip to the front swaps
+    /// the pair — with no gap left behind at either end.
+    ///
+    /// `anchor` is the row's origin — the earliest start it had before the
+    /// gesture that led here, which keeps a row from drifting right when its first
+    /// clip is dragged away. Pass `f64::INFINITY` to use the row's own earliest
+    /// start. Linked partners are carried by the same delta, keeping separated
+    /// audio locked to its video.
+    ///
+    /// Returns true when any clip moved.
+    pub fn resequence_row(
+        &mut self,
+        row: usize,
+        dragged: Option<Uuid>,
+        head: f64,
+        anchor: f64,
+    ) -> bool {
+        const EPS: f64 = 1.0e-6;
+
+        // Start order of the row minus the dragged clip: its stored start is
+        // stale for the whole gesture, so it cannot take part in the ordering.
+        let mut others: Vec<(f64, f64, Uuid)> = self
+            .timeline
+            .iter()
+            .filter(|c| c.track_row == row && Some(c.id) != dragged)
+            .map(|c| (c.start_time, c.duration, c.id))
+            .collect();
+        others.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+        let dragged_present = dragged.is_some_and(|d| self.timeline.iter().any(|c| c.id == d));
+        if others.is_empty() && !dragged_present {
+            return false;
+        }
+
+        // The row keeps its origin: only the order and the gaps change.
+        let anchor = if anchor.is_finite() {
+            anchor.max(0.0)
+        } else {
+            self.timeline
+                .iter()
+                .filter(|c| c.track_row == row)
+                .map(|c| c.start_time)
+                .fold(f64::INFINITY, f64::min)
+                .max(0.0)
+        };
+
+        let mut order: Vec<Uuid> = others.iter().map(|(_, _, id)| *id).collect();
+        if let Some(dragged) = dragged.filter(|_| dragged_present) {
+            let at = others
+                .iter()
+                .filter(|(start, duration, _)| start + duration * 0.5 < head)
+                .count();
+            order.insert(at.min(order.len()), dragged);
+        }
+
+        let mut cursor = if anchor.is_finite() { anchor } else { 0.0 };
+        let mut moves: Vec<(Uuid, f64)> = Vec::with_capacity(order.len());
+        for id in order {
+            let Some(duration) = self
+                .timeline
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.duration)
+            else {
+                continue;
+            };
+            moves.push((id, cursor));
+            cursor += duration;
+        }
+
+        let mut changed = false;
+        for (id, new_start) in moves {
+            let partner = self.mutual_partner(id);
+            let Some(start) = self
+                .timeline
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.start_time)
+            else {
+                continue;
+            };
+            let delta = new_start - start;
+            if delta.abs() <= EPS {
+                continue;
+            }
+            if let Some(c) = self.timeline.iter_mut().find(|c| c.id == id) {
+                c.start_time = new_start;
+            }
+            if let Some(pid) = partner {
+                if let Some(p) = self.timeline.iter_mut().find(|c| c.id == pid) {
+                    p.start_time = (p.start_time + delta).max(0.0);
+                }
+            }
+            changed = true;
+        }
+        changed
     }
 
     /// The clip `id` points at, only when that clip points back.
@@ -1275,12 +1385,44 @@ mod tests {
         );
     }
 
+    /// Video rows are sequences: wherever the clip is released, it starts at the
+    /// end of the last one. Any other landing spot would open a gap in the middle
+    /// of the row, which a drop is never aiming for.
+    #[test]
+    fn add_to_timeline_appends_a_video_clip_wherever_it_is_dropped() {
+        for at in [20.0, 2.0, 0.0] {
+            let mut state = ProjectState::default();
+            let first = push_clip(&mut state, 0.0, 4.0, 0);
+            let lib = push_library(&mut state, "C:\\test\\drop.mp4", ClipType::Video);
+            state
+                .library
+                .iter_mut()
+                .find(|l| l.id == lib)
+                .unwrap()
+                .duration = 3.0;
+
+            state.add_to_timeline(lib, at, 0);
+
+            let dropped = state.timeline.iter().find(|c| c.media_id == lib).unwrap();
+            assert_eq!(
+                dropped.start_time, 4.0,
+                "dropped at {at}s: must butt onto the end of the row"
+            );
+            assert_eq!(
+                clip(&state, first).start_time,
+                0.0,
+                "the row is not disturbed"
+            );
+        }
+    }
+
+    /// Audio rows are not sequences — an overlay starts where it is put.
     #[test]
     fn add_to_timeline_ripples_off_an_occupied_spot() {
         let mut state = ProjectState::default();
-        let existing = push_clip(&mut state, 0.0, 2.0, 0);
+        let existing = push_clip(&mut state, 0.0, 2.0, 1);
         // Library duration 2s, so the drop spans [1, 3) and collides.
-        let lib = push_library(&mut state, "C:\\test\\drop.mp4", ClipType::Video);
+        let lib = push_library(&mut state, "C:\\test\\drop.mp4", ClipType::Audio);
         state
             .library
             .iter_mut()
@@ -1288,13 +1430,91 @@ mod tests {
             .unwrap()
             .duration = 2.0;
 
-        state.add_to_timeline(lib, 1.0, 0);
+        state.add_to_timeline(lib, 1.0, 1);
 
         let dropped = state.timeline.iter().find(|c| c.media_id == lib).unwrap();
         assert_eq!(dropped.start_time, 1.0, "the drop keeps its snapped spot");
         assert!(
             clip(&state, existing).start_time >= dropped.start_time + dropped.duration - 1e-6,
             "the existing clip must be pushed clear of the drop"
+        );
+    }
+
+    #[test]
+    fn resequence_swaps_two_clips() {
+        let mut state = ProjectState::default();
+        let a = push_clip(&mut state, 0.0, 5.0, 0);
+        let b = push_clip(&mut state, 5.0, 5.0, 0);
+
+        // The second clip dragged in front of the first: the first follows it.
+        assert!(state.resequence_row(0, Some(b), 1.0, 0.0));
+        assert_eq!(clip(&state, b).start_time, 0.0);
+        assert_eq!(clip(&state, a).start_time, 5.0);
+    }
+
+    #[test]
+    fn resequence_bumps_the_clip_after_an_insertion() {
+        let mut state = ProjectState::default();
+        let a = push_clip(&mut state, 0.0, 5.0, 0);
+        let b = push_clip(&mut state, 5.0, 5.0, 0);
+        let c = push_clip(&mut state, 10.0, 5.0, 0);
+
+        // The last clip released just past the first one's midpoint.
+        assert!(state.resequence_row(0, Some(c), 6.0, 0.0));
+        assert_eq!(clip(&state, a).start_time, 0.0);
+        assert_eq!(clip(&state, c).start_time, 5.0);
+        assert_eq!(
+            clip(&state, b).start_time,
+            10.0,
+            "the middle clip is bumped over"
+        );
+    }
+
+    #[test]
+    fn resequence_closes_the_gap_a_departure_left() {
+        let mut state = ProjectState::default();
+        let a = push_clip(&mut state, 0.0, 5.0, 0);
+        let c = push_clip(&mut state, 5.0, 5.0, 0);
+        let b = push_clip(&mut state, 10.0, 5.0, 0);
+
+        // The middle clip dragged to the other video row: the row closes up
+        // behind it instead of leaving the hole it occupied.
+        state
+            .timeline
+            .iter_mut()
+            .find(|x| x.id == c)
+            .unwrap()
+            .track_row = 2;
+        assert!(state.resequence_row(0, None, 0.0, 0.0));
+        assert_eq!(clip(&state, a).start_time, 0.0);
+        assert_eq!(clip(&state, b).start_time, 5.0);
+    }
+
+    #[test]
+    fn resequence_carries_the_linked_audio_partner() {
+        let mut state = ProjectState::default();
+        let a = push_clip(&mut state, 0.0, 5.0, 0);
+        let a_audio = push_clip(&mut state, 0.0, 5.0, 1);
+        let b = push_clip(&mut state, 5.0, 5.0, 0);
+        state
+            .timeline
+            .iter_mut()
+            .find(|c| c.id == a)
+            .unwrap()
+            .linked_clip_id = Some(a_audio);
+        state
+            .timeline
+            .iter_mut()
+            .find(|c| c.id == a_audio)
+            .unwrap()
+            .linked_clip_id = Some(a);
+
+        assert!(state.resequence_row(0, Some(b), 1.0, 0.0));
+        assert_eq!(clip(&state, a).start_time, 5.0);
+        assert_eq!(
+            clip(&state, a_audio).start_time,
+            5.0,
+            "separated audio stays locked to its video"
         );
     }
 }

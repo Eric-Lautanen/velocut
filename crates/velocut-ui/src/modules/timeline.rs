@@ -40,6 +40,10 @@ pub struct TimelineModule {
     /// One-frame latency is imperceptible and avoids a second pass over clips.
     drag_target: Option<(Uuid, usize)>,
 
+    /// (clip_id, row, row origin) captured when a clip drag starts, so the row can
+    /// be re-packed on release without drifting away from where it began.
+    drag_origin: Option<(Uuid, usize, f64)>,
+
     /// Whether the hotkey reference popup is currently visible.
     /// Whether the hotkey reference popup is currently visible.
     hotkeys_open: bool,
@@ -73,6 +77,7 @@ impl TimelineModule {
             filter_popup: None,
             filter_popup_just_opened: false,
             drag_target: None,
+            drag_origin: None,
         }
     }
 }
@@ -640,14 +645,49 @@ impl EditorModule for TimelineModule {
                                     }
                                 };
 
-                                let mut snapped = raw_t;
-                                if snapped < 0.5 { snapped = 0.0; }
-                                let track_end: f64 = state.timeline.iter()
+                                // A drop near another clip on the target row butts up
+                                // against it instead of leaving a sliver of a gap: the
+                                // head snaps to a neighbour's end and the tail to a
+                                // neighbour's start, exactly like dragging a clip that is
+                                // already on the timeline. Only the row's single furthest
+                                // end used to be a target, so dropping before an existing
+                                // clip (or into a gap between two) landed wherever the
+                                // pointer was and looked adjacent without being adjacent —
+                                // which is also what stops a transition there from having
+                                // a zone to play in.
+                                let drop_lib = state.library.iter().find(|l| l.id == clip_id);
+                                let drop_duration = drop_lib.map(|l| l.duration).unwrap_or(0.0);
+                                let drop_is_video = drop_lib
+                                    .map(|l| l.clip_type == ClipType::Video)
+                                    .unwrap_or(false);
+                                let mut neighbors: Vec<SnapEdge> = state
+                                    .timeline
+                                    .iter()
                                     .filter(|c| c.track_row == enforced_row)
-                                    .map(|c| c.start_time + c.duration)
+                                    .map(|c| (c.start_time, c.start_time + c.duration))
+                                    .collect();
+                                neighbors.sort_unstable_by(|a, b| {
+                                    a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+                                });
+                                let mut snapped = raw_t;
+                                let row_end = neighbors
+                                    .iter()
+                                    .map(|(_, end)| *end)
+                                    .filter(|end| end.is_finite())
                                     .fold(f64::NEG_INFINITY, f64::max);
-                                if track_end.is_finite() && (snapped - track_end).abs() < 1.0 {
-                                    snapped = track_end;
+                                if drop_is_video && row_end.is_finite() {
+                                    // A video row is a sequence: the new clip joins
+                                    // the end of it wherever it is released.
+                                    snapped = row_end;
+                                } else if snapped < 0.5 {
+                                    snapped = 0.0;
+                                } else {
+                                    snapped = snap_clip_start(
+                                        snapped,
+                                        drop_duration,
+                                        &neighbors,
+                                        DROP_SNAP_SECS,
+                                    );
                                 }
 
                                 // Draw snap indicator only within the enforced lane.
@@ -658,7 +698,7 @@ impl EditorModule for TimelineModule {
                                     egui::vec2(rect.width(), track_height));
 
                                 let line_x   = time_origin_x + snapped as f32 * state.timeline_zoom;
-                                let snapping = track_end.is_finite() && (raw_t - track_end).abs() < 1.0;
+                                let snapping = (snapped - raw_t).abs() > f64::EPSILON;
 
                                 // Highlight the target lane so the user sees enforcement.
                                 painter.rect_stroke(
@@ -951,6 +991,16 @@ impl EditorModule for TimelineModule {
                                 cmd.push(EditorCommand::SelectTimelineClip(Some(clip.id)));
                                 cmd.push(EditorCommand::SelectLibraryClip(None));
                                 self.transition_popup = None;
+                                // Remember where this row began: the settle on release
+                                // re-packs it from that origin, so dragging the first
+                                // clip away cannot leave a hole at the front.
+                                let row_origin = state
+                                    .timeline
+                                    .iter()
+                                    .filter(|c| c.track_row == clip.track_row)
+                                    .map(|c| c.start_time)
+                                    .fold(f64::INFINITY, f64::min);
+                                self.drag_origin = Some((clip.id, clip.track_row, row_origin));
                             }
                             if clip_interact.dragged() {
                                 let delta_t = clip_interact.drag_delta().x as f64 / state.timeline_zoom as f64;
@@ -1019,6 +1069,18 @@ impl EditorModule for TimelineModule {
                             // Clear drag target when this clip is no longer being dragged.
                             if self.drag_target.map(|(id, _)| id) == Some(clip.id) {
                                 self.drag_target = None;
+                            }
+                            // Released: re-pack the row so the sequence keeps no
+                            // gaps. This is what makes a drop an insertion — the
+                            // clip it landed in front of is bumped along.
+                            if clip_interact.drag_stopped() {
+                                if let Some((id, from_row, anchor)) = self.drag_origin.take() {
+                                    cmd.push(EditorCommand::SettleSequence {
+                                        id,
+                                        from_row,
+                                        anchor,
+                                    });
+                                }
                             }
                             if clip_interact.hovered() && !left_trim.hovered() && !right_trim.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -2052,28 +2114,43 @@ fn max_clip_duration(source_duration: f64, source_offset: f64) -> f64 {
 /// comes through as (time, NAN) — the tail is meaningless for that target.
 type SnapEdge = (f64, f64);
 
-/// Each edge is the (start, end) time pair of a neighbor clip on the target
-/// row (or any time value paired with `NAN` — the playhead). Only the head
-/// used to snap, so a clip dragged right-to-left could never butt up against
-/// the clip after it. Whichever edge is nearer wins; on an exact distance tie
-/// the POSITION-earlier edge is chosen (the list is pre-sorted, so this makes
-/// the result independent of document order), and `new_start` is returned
-/// untouched when nothing is within `tolerance` seconds. On an exact distance
-/// tie the position-earlier edge wins: `edges` is pre-sorted by start and the
-/// strict `<` comparison keeps the first candidate seen.
+/// How near a dropped clip's edge has to be to another clip's edge before the
+/// two are butted together. A drop is a deliberate placement, so this is looser
+/// than the 8 px used while dragging a clip that is already on the timeline.
+const DROP_SNAP_SECS: f64 = 1.0;
+
+/// Each entry is the (start, end) time pair of a neighbor clip on the target
+/// row, or a bare time paired with `NAN` (the playhead). **Both** of a
+/// neighbor's edges are snap lines: its start (hang the moved clip's tail off
+/// it, or butt heads with it) and its end (butt the moved clip's head against
+/// it). Using only the start left a drag that approached a neighbor from the
+/// right unable to close the gap, so two clips that looked touching kept a
+/// sub-second hole between them — and a transition between them had no zone to
+/// play in. Only the head used to snap either, so a clip dragged right-to-left
+/// could never butt up against the clip after it.
+///
+/// Whichever line is nearer wins; on an exact distance tie the POSITION-earlier
+/// line is chosen (the list is pre-sorted, so this makes the result independent
+/// of document order: the strict `<` comparison keeps the first candidate
+/// seen), and `new_start` is returned untouched when nothing is within
+/// `tolerance` seconds.
 fn snap_clip_start(new_start: f64, duration: f64, edges: &[SnapEdge], tolerance: f64) -> f64 {
     let mut best: Option<(f64, f64)> = None;
-    for (edge, _) in edges {
-        let head = (new_start - *edge).abs();
-        let tail = (new_start + duration - *edge).abs();
-        for (dist, snapped) in [(head, *edge), (tail, *edge - duration)] {
-            // A snap that would push the clip before t=0 cannot line up with
-            // the edge anyway, so treat it as no candidate.
-            if snapped < 0.0 {
-                continue;
-            }
-            if dist < tolerance && best.is_none_or(|(d, _)| dist < d) {
-                best = Some((dist, snapped));
+    for &(start, end) in edges {
+        // `end` is NAN for a bare time (the playhead): it has no far edge, and
+        // every comparison against NAN is false, so it simply drops out below.
+        for edge in [start, end] {
+            let head = (new_start - edge).abs();
+            let tail = (new_start + duration - edge).abs();
+            for (dist, snapped) in [(head, edge), (tail, edge - duration)] {
+                // A snap that would push the clip before t=0 cannot line up
+                // with the edge anyway, so treat it as no candidate.
+                if snapped < 0.0 {
+                    continue;
+                }
+                if dist < tolerance && best.is_none_or(|(d, _)| dist < d) {
+                    best = Some((dist, snapped));
+                }
             }
         }
     }
@@ -2146,6 +2223,25 @@ mod waveform_tests {
     #[test]
     fn snap_locks_the_head_to_an_edge() {
         assert_eq!(snap_clip_start(4.9, 2.0, &[(5.0, 7.0)], 0.25), 5.0);
+    }
+
+    #[test]
+    fn snap_locks_the_head_to_a_neighbors_end() {
+        // Approaching the previous clip from the right: its END is the line to
+        // butt against, so the gap closes exactly.
+        assert_eq!(snap_clip_start(4.9, 2.0, &[(0.0, 5.0)], 0.25), 5.0);
+    }
+
+    #[test]
+    fn snap_locks_the_tail_to_a_neighbors_end() {
+        // Tail 0.1 past the end of a clip that is entirely to the left.
+        assert_eq!(snap_clip_start(3.1, 2.0, &[(0.0, 5.0)], 0.25), 3.0);
+    }
+
+    #[test]
+    fn snap_uses_a_bare_time_as_a_single_line() {
+        // The playhead arrives as (time, NAN) — the NAN edge must not win.
+        assert_eq!(snap_clip_start(4.9, 2.0, &[(5.0, f64::NAN)], 0.25), 5.0);
     }
 
     #[test]

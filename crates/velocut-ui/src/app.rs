@@ -520,6 +520,13 @@ impl VeloCutApp {
             } => {
                 move_clip(&mut self.state, id, new_start, new_row);
             }
+            EditorCommand::SettleSequence {
+                id,
+                from_row,
+                anchor,
+            } => {
+                settle_sequence(&mut self.state, id, from_row, anchor);
+            }
             EditorCommand::SplitClipAt(t) => {
                 if let Some(clip) = split_target_at(&self.state, t) {
                     split_clip_and_partners(&mut self.state, &clip, t);
@@ -1213,6 +1220,28 @@ fn linked_partner_id(state: &ProjectState, id: Uuid) -> Option<Uuid> {
 /// nudge, so an A-only drag must not shuffle the video row). The partner's row
 /// is made room on before the sync writes its new span.
 ///
+/// Re-pack the video row a drag left behind, so its clips stay butt-joined in
+/// start order.
+///
+/// The drag itself stays free — the clip follows the pointer and ripples what it
+/// lands on — so this is what turns a drop into an insertion: the clip it landed
+/// in front of is bumped along, and the spot it came from closes up. `anchor` is
+/// the row's origin from before the drag, which keeps the row from drifting right
+/// when its first clip is the one that was dragged away.
+fn settle_sequence(state: &mut ProjectState, id: Uuid, from_row: usize, anchor: f64) {
+    let row = state
+        .timeline
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.track_row);
+    if from_row.is_multiple_of(2) {
+        state.resequence_row(from_row, None, 0.0, anchor);
+    }
+    if let Some(row) = row.filter(|r| r.is_multiple_of(2) && *r != from_row) {
+        state.resequence_row(row, None, 0.0, f64::INFINITY);
+    }
+}
+
 /// `MoveTimelineClip` arrives every frame during a drag, so this must be
 /// idempotent: `make_room_on_row` only shifts by the overlap that still exists,
 /// never by the whole clip duration per frame.
@@ -2194,6 +2223,96 @@ mod timeline_edit_tests {
             8.0,
             "the mirrored A span must push its own neighbours clear"
         );
+    }
+
+    // ── Reordering: a free drag followed by a settle on release ────────────
+
+    #[test]
+    fn dropping_the_second_clip_first_attaches_the_first_behind_it() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut state = state_with(vec![clip(a, 0.0, 5.0, 0), clip(b, 5.0, 5.0, 0)]);
+
+        // The second clip dropped over the first, then released.
+        move_clip(&mut state, b, 1.0, 0);
+        settle_sequence(&mut state, b, 0, 0.0);
+
+        assert_eq!(get(&state, b).start_time, 0.0);
+        assert_eq!(
+            get(&state, a).start_time,
+            5.0,
+            "the first clip attaches to the end of the second"
+        );
+    }
+
+    #[test]
+    fn dropping_the_last_clip_between_the_first_two_bumps_the_middle_one() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let mut state = state_with(vec![
+            clip(a, 0.0, 5.0, 0),
+            clip(b, 5.0, 5.0, 0),
+            clip(c, 10.0, 5.0, 0),
+        ]);
+
+        // The last clip dropped just after the first one, then released.
+        move_clip(&mut state, c, 6.0, 0);
+        settle_sequence(&mut state, c, 0, 0.0);
+
+        assert_eq!(get(&state, a).start_time, 0.0);
+        assert_eq!(get(&state, c).start_time, 5.0);
+        assert_eq!(
+            get(&state, b).start_time,
+            10.0,
+            "the middle clip is bumped over with no gap left behind"
+        );
+    }
+
+    #[test]
+    fn dragging_the_first_clip_past_the_others_leaves_no_hole_at_the_front() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut state = state_with(vec![clip(a, 0.0, 5.0, 0), clip(b, 5.0, 5.0, 0)]);
+
+        // The first clip dragged past the second and released.
+        move_clip(&mut state, a, 12.0, 0);
+        settle_sequence(&mut state, a, 0, 0.0);
+
+        assert_eq!(
+            get(&state, b).start_time,
+            0.0,
+            "the row still starts at zero"
+        );
+        assert_eq!(get(&state, a).start_time, 5.0);
+    }
+
+    #[test]
+    fn moving_a_clip_to_the_other_video_row_closes_up_its_old_row() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let mut state = state_with(vec![clip(a, 0.0, 5.0, 0), clip(b, 10.0, 5.0, 0)]);
+
+        move_clip(&mut state, a, 0.0, 2);
+        settle_sequence(&mut state, a, 0, 0.0);
+
+        assert_eq!(get(&state, a).track_row, 2);
+        assert_eq!(
+            get(&state, b).start_time,
+            0.0,
+            "the old row closes behind it"
+        );
+    }
+
+    #[test]
+    fn audio_drags_are_not_re_sequenced() {
+        let (mut state, v, a) = linked_video_with_audio(0.0, 4.0);
+
+        move_clip(&mut state, a, 9.0, 1);
+        settle_sequence(&mut state, a, 1, 0.0);
+
+        assert_eq!(get(&state, a).start_time, 9.0, "an overlay keeps its spot");
+        assert_eq!(get(&state, v).start_time, 0.0);
     }
 
     #[test]
